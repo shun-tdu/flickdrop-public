@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // パネルは起動時に作って使い回す（表示遅延ゼロのため）
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 360),
+            contentRect: NSRect(x: 0, y: 0, width: WheelGeometry.panelSize, height: WheelGeometry.panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false
         )
@@ -135,16 +135,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 設定を読み直し、前面アプリ用プロファイルがあれば切り替える
         model.prepare(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
 
-        var origin = NSPoint(x: center.x - 180, y: center.y - 180)
-        // 画面端ではパネルが画面内に収まるようクランプする
+        // 画面端ではホイールが画面内に収まるように中心をずらす。外側のリングの分はフォルダがあるときだけ空ける
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-            let visible = screen.visibleFrame
-            origin.x = min(max(origin.x, visible.minX), visible.maxX - 360)
-            origin.y = min(max(origin.y, visible.minY), visible.maxY - 360)
+            let margin = model.hasFolder ? WheelGeometry.panelSize / 2 : WheelGeometry.innerRingRadius + 20
+            let area = screen.visibleFrame.insetBy(dx: margin, dy: margin)
+            let clamped = NSPoint(x: min(max(center.x, area.minX), area.maxX),
+                                  y: min(max(center.y, area.minY), area.maxY))
+            if clamped != center {
+                center = clamped
+                moveCursor(to: clamped)
+            }
         }
-        panel.setFrameOrigin(origin)
-        // クランプでパネルがずれた場合、判定の中心も見た目の中心に合わせる
-        center = NSPoint(x: origin.x + 180, y: origin.y + 180)
+        panel.setFrameOrigin(NSPoint(x: center.x - WheelGeometry.panelSize / 2,
+                                     y: center.y - WheelGeometry.panelSize / 2))
         panel.orderFrontRegardless()
 
         let update: (NSEvent) -> Void = { [weak self] _ in
@@ -161,18 +164,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func moveCursor(to point: NSPoint) {
+        // Core Graphics の座標は、主画面の左上が原点で y が下向き
+        CGWarpMouseCursorPosition(CGPoint(x: point.x, y: NSScreen.screens[0].frame.maxY - point.y))
+        // 移動直後にマウスの動きが一瞬無視されるのを防ぐ
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
     private func updateSelection() {
         let location = NSEvent.mouseLocation
-        let dx = location.x - center.x
-        let dy = location.y - center.y
-        guard hypot(dx, dy) > 40 else { model.selectedIndex = nil; return } // デッドゾーン
-
-        let count = model.slots.count
-        guard count > 0 else { model.selectedIndex = nil; return }
-        var angle = atan2(dy, dx)              // 画面座標は y 上向き
-        angle = Double.pi / 2 - angle          // 上を 0 度に
-        if angle < 0 { angle += 2 * Double.pi }
-        model.selectedIndex = Int(angle / (2 * Double.pi / Double(count)) + 0.5) % count
+        model.select(dx: location.x - center.x, dy: location.y - center.y)
     }
 
     private func hideWheel(by trigger: Trigger, runsSelection: Bool) {
@@ -183,6 +184,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mouseMonitors.forEach { NSEvent.removeMonitor($0) }
         mouseMonitors.removeAll()
         if runsSelection { model.runSelected() }
-        model.selectedIndex = nil
+        model.clearSelection()
     }
 }

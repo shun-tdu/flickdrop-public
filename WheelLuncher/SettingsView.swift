@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 @Observable
 final class SettingsModel {
     static let slotRange = 2...12
+    static let childRange = 1...8
 
     private(set) var config: WheelConfig = .default
     private(set) var isUnreadable = false
@@ -81,12 +82,17 @@ final class SettingsModel {
     private static func withUniqueIDs(_ config: WheelConfig) -> WheelConfig {
         var config = config
         var seen = Set<UUID>()
+        func fix(_ slots: [Slot]) -> [Slot] {
+            slots.map { slot in
+                var slot = slot
+                if !seen.insert(slot.id).inserted { slot.id = UUID() }
+                slot.children = slot.children.map(fix)
+                return slot
+            }
+        }
         for p in config.profiles.indices {
             if !seen.insert(config.profiles[p].id).inserted { config.profiles[p].id = UUID() }
-            for s in config.profiles[p].slots.indices
-            where !seen.insert(config.profiles[p].slots[s].id).inserted {
-                config.profiles[p].slots[s].id = UUID()
-            }
+            config.profiles[p].slots = fix(config.profiles[p].slots)
         }
         return config
     }
@@ -138,7 +144,7 @@ final class SettingsModel {
             return
         }
         let base = config.profiles.first { $0.appBundleID == nil } ?? config.profiles[0]
-        let slots = base.slots.map { Slot(label: $0.label, symbol: $0.symbol, action: $0.action) }
+        let slots = base.slots.map { $0.duplicated() }
         let profile = Profile(appBundleID: bundleID, slots: slots)
         selectedProfileID = profile.id
         edit { $0.profiles.append(profile) }
@@ -156,35 +162,91 @@ final class SettingsModel {
 
     // MARK: スロット
 
-    var selectedSlot: Slot? { selectedProfile?.slots.first { $0.id == selectedSlotID } }
-    var canAddSlot: Bool { (selectedProfile?.slots.count ?? .max) < Self.slotRange.upperBound }
-    var canRemoveSlot: Bool {
-        selectedSlot != nil && (selectedProfile?.slots.count ?? 0) > Self.slotRange.lowerBound
+    /// 一覧の1行。フォルダの中身は、フォルダの直後に続く
+    struct Row: Identifiable {
+        let slot: Slot
+        let folderID: UUID?
+        var id: UUID { slot.id }
     }
 
-    func addSlot() {
-        guard canAddSlot, let index = profileIndex else { return }
+    var rows: [Row] {
+        (selectedProfile?.slots ?? []).flatMap { slot in
+            [Row(slot: slot, folderID: nil)] + (slot.children ?? []).map { Row(slot: $0, folderID: slot.id) }
+        }
+    }
+
+    private var selectedRow: Row? { rows.first { $0.id == selectedSlotID } }
+    var selectedSlot: Slot? { selectedRow?.slot }
+    var isChildSelected: Bool { selectedRow?.folderID != nil }
+
+    private func siblingCount(in folderID: UUID?) -> Int { rows.filter { $0.folderID == folderID }.count }
+    private func range(in folderID: UUID?) -> ClosedRange<Int> { folderID == nil ? Self.slotRange : Self.childRange }
+
+    func canAddSlot(to folderID: UUID?) -> Bool {
+        selectedProfile != nil && siblingCount(in: folderID) < range(in: folderID).upperBound
+    }
+
+    /// 追加ボタンは、選択中の項目と同じ階層に足す
+    var canAddSibling: Bool { canAddSlot(to: selectedRow?.folderID) }
+    func addSibling() { addSlot(to: selectedRow?.folderID) }
+
+    var canRemoveSlot: Bool {
+        guard let row = selectedRow else { return false }
+        return siblingCount(in: row.folderID) > range(in: row.folderID).lowerBound
+    }
+
+    func addSlot(to folderID: UUID?) {
+        guard canAddSlot(to: folderID) else { return }
         let slot = Slot(label: "新しい項目", symbol: "star", action: .launchApp(bundleID: ""))
         selectedSlotID = slot.id
-        edit { $0.profiles[index].slots.append(slot) }
+        editSiblings(in: folderID) { $0.append(slot) }
     }
 
     func removeSlot() {
-        guard canRemoveSlot, let index = profileIndex else { return }
-        let id = selectedSlotID
-        edit { $0.profiles[index].slots.removeAll { $0.id == id } }
+        guard canRemoveSlot, let row = selectedRow else { return }
+        selectedSlotID = row.folderID
+        editSiblings(in: row.folderID) { $0.removeAll { $0.id == row.id } }
     }
 
-    func moveSlots(from source: IndexSet, to destination: Int) {
-        guard let index = profileIndex else { return }
-        edit { $0.profiles[index].slots.move(fromOffsets: source, toOffset: destination) }
+    /// 並べ替えは同じ階層の中だけ。フォルダの外へ動かした中身は、フォルダの端に置く
+    func moveRows(from source: IndexSet, to destination: Int) {
+        let rows = rows
+        guard let index = source.first, rows.indices.contains(index) else { return }
+        let row = rows[index]
+        let siblings = rows.filter { $0.folderID == row.folderID }
+        guard let from = siblings.firstIndex(where: { $0.id == row.id }) else { return }
+        let to = rows.prefix(destination).filter { $0.folderID == row.folderID }.count
+        editSiblings(in: row.folderID) { $0.move(fromOffsets: [from], toOffset: to) }
+    }
+
+    private func editSiblings(in folderID: UUID?, _ change: (inout [Slot]) -> Void) {
+        if let folderID {
+            updateSlot(folderID) { folder in
+                var slots = folder.children ?? []
+                change(&slots)
+                folder.children = slots
+            }
+        } else if let index = profileIndex {
+            edit { change(&$0.profiles[index].slots) }
+        }
     }
 
     func updateSlot(_ id: UUID, _ change: (inout Slot) -> Void) {
-        for p in config.profiles.indices {
-            guard let s = config.profiles[p].slots.firstIndex(where: { $0.id == id }) else { continue }
-            edit { change(&$0.profiles[p].slots[s]) }
-            return
+        func update(_ slots: inout [Slot]) -> Bool {
+            for i in slots.indices {
+                if slots[i].id == id {
+                    change(&slots[i])
+                    return true
+                }
+                if var children = slots[i].children, update(&children) {
+                    slots[i].children = children
+                    return true
+                }
+            }
+            return false
+        }
+        edit { config in
+            for p in config.profiles.indices where update(&config.profiles[p].slots) { return }
         }
     }
 }
@@ -288,17 +350,18 @@ private struct WheelTab: View {
             Divider()
             VStack(spacing: 0) {
                 List(selection: $model.selectedSlotID) {
-                    ForEach(model.selectedProfile?.slots ?? []) { slot in
+                    ForEach(model.rows) { row in
                         Label {
-                            Text(slot.label)
+                            Text(row.slot.label)
                         } icon: {
-                            SlotIcon(slot: slot, appIconSize: 16)
+                            SlotIcon(slot: row.slot, appIconSize: 16)
                         }
+                        .padding(.leading, row.folderID == nil ? 0 : 20)
                     }
-                    .onMove(perform: model.moveSlots)
+                    .onMove(perform: model.moveRows)
                 }
-                AddRemoveBar(canAdd: model.canAddSlot, canRemove: model.canRemoveSlot,
-                             add: model.addSlot, remove: model.removeSlot)
+                AddRemoveBar(canAdd: model.canAddSibling, canRemove: model.canRemoveSlot,
+                             add: model.addSibling, remove: model.removeSlot)
             }
             .frame(width: 200)
             Divider()
@@ -320,14 +383,23 @@ private struct AddRemoveBar: View {
     let remove: () -> Void
 
     var body: some View {
-        HStack {
-            Button("追加", systemImage: "plus", action: add).disabled(!canAdd)
-            Button("削除", systemImage: "minus", action: remove).disabled(!canRemove)
+        HStack(spacing: 4) {
+            button("追加", systemImage: "plus", action: add).disabled(!canAdd)
+            button("削除", systemImage: "minus", action: remove).disabled(!canRemove)
             Spacer()
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
-        .padding(8)
+        .padding(4)
+    }
+
+    // 記号の線の上しか反応しないので、押せる範囲を広げる
+    private func button(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .frame(width: 24, height: 24)
+                .contentShape(.rect)
+        }
     }
 }
 
@@ -339,6 +411,7 @@ private enum ActionType: String, CaseIterable {
     case openURL = "URL を開く"
     case menuItem = "メニュー項目"
     case pasteText = "定型文を貼り付け"
+    case folder = "フォルダ"
 
     init(_ action: ActionKind) {
         switch action {
@@ -347,6 +420,7 @@ private enum ActionType: String, CaseIterable {
         case .openURL: self = .openURL
         case .menuItem: self = .menuItem
         case .pasteText: self = .pasteText
+        case .folder: self = .folder
         }
     }
 
@@ -357,6 +431,7 @@ private enum ActionType: String, CaseIterable {
         case .openURL: .openURL("")
         case .menuItem: .menuItem(path: [])
         case .pasteText: .pasteText("")
+        case .folder: .folder(slots: [])
         }
     }
 }
@@ -364,6 +439,12 @@ private enum ActionType: String, CaseIterable {
 private struct SlotEditor: View {
     let model: SettingsModel
     let slot: Slot
+    // フォルダをやめると中身が消えるので、確認するまで保留する
+    @State private var pendingType: ActionType?
+
+    private var availableTypes: [ActionType] {
+        ActionType.allCases.filter { $0 != .folder || !model.isChildSelected }
+    }
 
     var body: some View {
         Form {
@@ -383,15 +464,34 @@ private struct SlotEditor: View {
                 Picker("動作", selection: Binding(
                     get: { ActionType(slot.action) },
                     set: { type in
-                        if type != ActionType(slot.action) { setAction(type.initialAction) }
+                        guard type != ActionType(slot.action) else { return }
+                        if slot.children?.isEmpty == false { pendingType = type } else { setType(type) }
                     }
                 )) {
-                    ForEach(ActionType.allCases, id: \.self) { Text($0.rawValue) }
+                    ForEach(availableTypes, id: \.self) { Text($0.rawValue) }
                 }
                 actionFields
             }
         }
         .formStyle(.grouped)
+        .alert("フォルダの中身を削除しますか？", isPresented: Binding(
+            get: { pendingType != nil }, set: { if !$0 { pendingType = nil } }
+        ), presenting: pendingType) { type in
+            Button("削除して変更", role: .destructive) { setType(type) }
+            Button("キャンセル", role: .cancel) {}
+        } message: { _ in
+            Text("動作を変えると、中の \(slot.children?.count ?? 0) 個の項目が消えます。")
+        }
+    }
+
+    private func setType(_ type: ActionType) {
+        guard type == .folder else { return setAction(type.initialAction) }
+        // 元の動作を失わないように、最初の中身として残す
+        let original = slot.duplicated()
+        model.updateSlot(slot.id) {
+            $0.symbol = "folder"
+            $0.action = .folder(slots: [original])
+        }
     }
 
     private func setAction(_ action: ActionKind) {
@@ -433,6 +533,17 @@ private struct SlotEditor: View {
             TextField("定型文", text: Binding(get: { text }, set: { setAction(.pasteText($0)) }),
                       axis: .vertical)
                 .lineLimit(3...8)
+        case .folder(let slots):
+            LabeledContent("中の項目") {
+                HStack {
+                    Text("\(slots.count) 個")
+                    Button("追加") { model.addSlot(to: slot.id) }
+                        .disabled(!model.canAddSlot(to: slot.id))
+                }
+            }
+            Text("中の項目は、左の一覧で選ぶと編集できます。アイコンには、中のアプリが優先して表示されます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

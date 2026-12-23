@@ -14,6 +14,7 @@ enum ActionKind: Codable{
     case keystroke(keyCode: UInt16, modifiers: UInt64)
     case menuItem (path: [String])
     case pasteText(String)
+    case folder(slots: [Slot])
 }
 
 struct Slot: Codable, Identifiable{
@@ -34,6 +35,25 @@ struct Slot: Codable, Identifiable{
         label = try c.decode(String.self, forKey: .label)
         symbol = try c.decode(String.self, forKey: .symbol)
         action = try c.decode(ActionKind.self, forKey: .action)
+    }
+}
+
+extension Slot {
+    /// フォルダの中身。フォルダでなければ nil
+    var children: [Slot]? {
+        get {
+            if case .folder(let slots) = action { return slots }
+            return nil
+        }
+        set {
+            if let newValue { action = .folder(slots: newValue) }
+        }
+    }
+
+    func duplicated() -> Slot {
+        var copy = Slot(label: label, symbol: symbol, action: action)
+        copy.children = children?.map { $0.duplicated() }
+        return copy
     }
 }
 
@@ -233,7 +253,8 @@ private func findMenuItem(in element: AXUIElement, path: [String]) -> AXUIElemen
 
 // enum → ストラテジーへの変換はここ1箇所だけ（switch の網羅性チェックはここで効く）
 extension ActionKind {
-    @MainActor var executor: ActionExecuting {
+    /// フォルダ自体には実行するものがないので nil
+    @MainActor var executor: ActionExecuting? {
         switch self {
         case .launchApp(let bundleID): return LaunchAppAction(bundleID: bundleID)
         case .openURL(let url): return OpenURLAction(urlString: url)
@@ -241,16 +262,41 @@ extension ActionKind {
             return KeystrokeAction(keyCode: keyCode, modifiers: CGEventFlags(rawValue: modifiers))
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
+        case .folder: return nil
         }
     }
 }
 
 // MARK: - モデル
 
+/// 角度はすべて、上を 0 とする時計回りのラジアン
+enum WheelGeometry {
+    // 境目での手ぶれで選択が振動しないよう、入る側と出る側の境界をずらす
+    static let deadZoneExit = 44.0
+    static let deadZoneEnter = 36.0
+    static let outerRingEnter = 170.0
+    static let outerRingExit = 150.0
+    static let boundaryMargin = 6.0
+
+    static let innerRingRadius = 160.0
+    static let outerRingInnerRadius = 170.0
+    static let outerRingRadius = 256.0
+    static let panelSize = 560.0
+
+    static func childStep(count: Int) -> Double {
+        min(24 * .pi / 180, 2 * .pi / Double(count))
+    }
+
+    static func childAngle(index: Int, count: Int, folderAngle: Double) -> Double {
+        folderAngle + (Double(index) - Double(count - 1) / 2) * childStep(count: count)
+    }
+}
+
 @MainActor
 @Observable
 final class WheelModel {
-    var selectedIndex: Int? = nil
+    private(set) var selectedIndex: Int?
+    private(set) var selectedChildIndex: Int?
     private(set) var slots: [Slot] = WheelConfig.default.profiles[0].slots
 
     let store: SettingsStore
@@ -266,12 +312,63 @@ final class WheelModel {
             ?? config.profiles.first { $0.appBundleID == nil }
             ?? config.profiles[0]
         slots = profile.slots.isEmpty ? WheelConfig.default.profiles[0].slots : profile.slots
+        clearSelection()
+    }
+
+    var hasFolder: Bool { slots.contains { $0.children?.isEmpty == false } }
+
+    /// 選択中のフォルダの中身
+    var openChildren: [Slot] { selectedIndex.flatMap { slots[$0].children } ?? [] }
+
+    var selectedSlot: Slot? {
+        if let selectedChildIndex { return openChildren[selectedChildIndex] }
+        return selectedIndex.map { slots[$0] }
+    }
+
+    func slotAngle(_ index: Int) -> Double {
+        2 * .pi * Double(index) / Double(slots.count)
+    }
+
+    func clearSelection() {
         selectedIndex = nil
+        selectedChildIndex = nil
+    }
+
+    /// ホイール中心からの距離で選択を更新する（y は上向き）
+    func select(dx: Double, dy: Double) {
+        let distance = hypot(dx, dy)
+        let deadZone = selectedIndex == nil ? WheelGeometry.deadZoneExit : WheelGeometry.deadZoneEnter
+        guard distance > deadZone, !slots.isEmpty else { return clearSelection() }
+        let angle = atan2(dx, dy)
+        let margin = WheelGeometry.boundaryMargin / distance
+        let isOutside = distance > (selectedChildIndex == nil
+            ? WheelGeometry.outerRingEnter : WheelGeometry.outerRingExit)
+
+        // 外側のリングにいる間は、角度が隣の項目にかかってもフォルダを切り替えない
+        if !(isOutside && !openChildren.isEmpty) {
+            let step = 2 * .pi / Double(slots.count)
+            let keepsCurrent = selectedIndex.map {
+                abs(remainder(angle - slotAngle($0), 2 * .pi)) <= step / 2 + margin
+            } ?? false
+            if !keepsCurrent {
+                selectedIndex = (Int((angle / step).rounded()) + slots.count) % slots.count
+            }
+        }
+
+        guard isOutside, let selectedIndex, !openChildren.isEmpty else {
+            selectedChildIndex = nil
+            return
+        }
+        let count = openChildren.count
+        let difference = remainder(angle - slotAngle(selectedIndex), 2 * .pi)
+        let step = WheelGeometry.childStep(count: count)
+        let position = difference / step + Double(count - 1) / 2
+        if let current = selectedChildIndex, abs(position - Double(current)) <= 0.5 + margin / step { return }
+        selectedChildIndex = min(max(Int(position.rounded()), 0), count - 1)
     }
 
     func runSelected() {
-        guard let index = selectedIndex, slots.indices.contains(index) else { return }
-        slots[index].action.executor.execute()
+        selectedSlot?.action.executor?.execute()
     }
 }
 
