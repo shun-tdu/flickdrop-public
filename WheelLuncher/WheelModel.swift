@@ -278,9 +278,10 @@ enum WheelGeometry {
     static let outerRingExit = 150.0
     static let boundaryMargin = 6.0
 
+    static let holeRadius = 56.0
     static let innerRingRadius = 160.0
-    static let outerRingInnerRadius = 170.0
-    static let outerRingRadius = 256.0
+    static let outerRingInnerRadius = 176.0
+    static let outerRingRadius = 260.0
     static let panelSize = 560.0
 
     static func childStep(count: Int) -> Double {
@@ -295,6 +296,8 @@ enum WheelGeometry {
 @MainActor
 @Observable
 final class WheelModel {
+    /// 開くアニメーションの開始に使う
+    var isPresented = false
     private(set) var selectedIndex: Int?
     private(set) var selectedChildIndex: Int?
     private(set) var slots: [Slot] = WheelConfig.default.profiles[0].slots

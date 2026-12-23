@@ -149,6 +149,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrameOrigin(NSPoint(x: center.x - WheelGeometry.panelSize / 2,
                                      y: center.y - WheelGeometry.panelSize / 2))
         panel.orderFrontRegardless()
+        // 閉じた状態を一度描いてから開かないと、アニメーションにならない
+        DispatchQueue.main.async { [weak self] in
+            guard let self, activeTrigger != nil else { return }
+            model.isPresented = true
+        }
 
         let update: (NSEvent) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { self?.updateSelection() }
@@ -181,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeTrigger = nil
         panel.orderOut(nil)
         panel.ignoresMouseEvents = true
+        model.isPresented = false
         mouseMonitors.forEach { NSEvent.removeMonitor($0) }
         mouseMonitors.removeAll()
         if runsSelection { model.runSelected() }
