@@ -145,6 +145,50 @@ struct SlotIcon: View {
     }
 }
 
+/// シャボン玉のような干渉色の膜。縁ほど濃く、内側ほど薄い
+private struct ThinFilm<S: Shape>: View {
+    let shape: S
+    let inner: Double
+    let outer: Double
+
+    private static var colors: [Color] {
+        let cycle = [
+            Color(red: 0.80, green: 0.96, blue: 1.0),
+            Color(red: 0.87, green: 0.87, blue: 1.0),
+            Color(red: 1.0, green: 0.85, blue: 0.94),
+            Color(red: 1.0, green: 0.95, blue: 0.83),
+        ]
+        return cycle + cycle + [cycle[0]]
+    }
+
+    var body: some View {
+        // 毎コマ描き直すと操作に遅れるので、動かす側は回転・拡大・不透明度だけを変えること
+        Canvas { context, size in
+            let rect = CGRect(origin: .zero, size: size)
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let path = shape.path(in: rect)
+            let colors = GraphicsContext.Shading.conicGradient(
+                Gradient(colors: Self.colors), center: center)
+
+            context.drawLayer { layer in
+                layer.fill(path, with: colors)
+                layer.blendMode = .destinationIn
+                layer.fill(Path(rect), with: .radialGradient(Gradient(stops: [
+                    .init(color: .black.opacity(0.07), location: 0),
+                    .init(color: .black.opacity(0.015), location: 0.3),
+                    .init(color: .black.opacity(0.015), location: 0.65),
+                    .init(color: .black.opacity(0.08), location: 1),
+                ]), center: center, startRadius: inner, endRadius: outer))
+            }
+            context.drawLayer { layer in
+                layer.opacity = 0.8
+                layer.stroke(path, with: colors, lineWidth: 0.8)
+                layer.stroke(path, with: .color(.white.opacity(0.45)), lineWidth: 0.5)
+            }
+        }
+    }
+}
+
 struct WheelView: View {
     var model: WheelModel
 
@@ -157,12 +201,13 @@ struct WheelView: View {
 
     @State private var lens: Lens?
     @State private var movesClockwise = true
+    @State private var filmPhase = 0.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // ブルコッタの主役の青 #518793
     private let accent = Color(red: 81 / 255, green: 135 / 255, blue: 147 / 255)
-    // 透明なガラスの上でも白い文字が読めるように、少しだけ暗くする
-    private let glass = Glass.clear.tint(.black.opacity(0.18))
+    // 膜の薄さを損なわない範囲で、白い文字が読めるように少しだけ暗くする
+    private let glass = Glass.clear.tint(.black.opacity(0.06))
 
     var body: some View {
         ZStack {
@@ -180,6 +225,7 @@ struct WheelView: View {
             }
             .animation(motion(.spring(duration: 0.15, bounce: 0.15)), value: model.isPresented)
             if let lens { lensView(lens) }
+            film
             labels
             // 中央: 選択中のアクション名（未選択なら何も出さない）
             if let slot = model.selectedSlot {
@@ -200,20 +246,45 @@ struct WheelView: View {
 
     private var fanAnimation: Animation { motion(.spring(duration: 0.24, bounce: 0.18)) }
 
-    private func fan(_ index: Int, part: FolderFan.Part, wheelProgress: Double) -> some View {
-        let isOpen = model.selectedIndex == index
+    private func fanShape(_ index: Int, part: FolderFan.Part, wheelProgress: Double, progress: Double) -> FolderFan {
         let count = model.slots[index].children?.count ?? 0
-        return Color.clear
-            .glassEffect(glass, in: FolderFan(
-                part: part, angle: model.slotAngle(index),
-                width: WheelGeometry.childStep(count: count) * Double(count),
-                wheelProgress: wheelProgress, progress: isOpen ? 1 : 0
-            ))
-            .animation(fanAnimation, value: isOpen)
+        return FolderFan(part: part, angle: model.slotAngle(index),
+                         width: WheelGeometry.childStep(count: count) * Double(count),
+                         wheelProgress: wheelProgress, progress: progress)
+    }
+
+    private func fan(_ index: Int, part: FolderFan.Part, wheelProgress: Double) -> some View {
+        Color.clear
+            .glassEffect(glass, in: fanShape(index, part: part, wheelProgress: wheelProgress,
+                                               progress: model.selectedIndex == index ? 1 : 0))
+            .animation(fanAnimation, value: model.selectedIndex == index)
     }
 
     private func motion(_ animation: Animation) -> Animation {
         reduceMotion ? .easeOut(duration: 0.1) : animation
+    }
+
+    // MARK: 膜
+
+    private var film: some View {
+        ZStack {
+            ThinFilm(shape: WheelRing(progress: 1), inner: WheelGeometry.holeRadius, outer: WheelGeometry.innerRingRadius)
+                .rotationEffect(.radians(filmPhase))
+                .animation(motion(.easeOut(duration: 0.12)), value: filmPhase)
+                .scaleEffect(model.isPresented ? 1 : 0.15)
+                .opacity(model.isPresented ? 1 : 0)
+                .animation(motion(.spring(duration: 0.15, bounce: 0.15)), value: model.isPresented)
+            ForEach(folderIndices, id: \.self) { i in
+                let isOpen = model.selectedIndex == i
+                ThinFilm(shape: fanShape(i, part: .fan, wheelProgress: 1, progress: 1),
+                         inner: WheelGeometry.outerRingInnerRadius, outer: WheelGeometry.outerRingRadius)
+                    .scaleEffect(isOpen ? 1 : 0.7)
+                    .animation(fanAnimation, value: isOpen)
+                    // 扇が開き切る前は形が合わないので、遅らせて出し、閉じるときは先に消す
+                    .opacity(isOpen ? 1 : 0)
+                    .animation(isOpen ? .easeOut(duration: 0.08).delay(0.06) : .easeOut(duration: 0.04), value: isOpen)
+            }
+        }
     }
 
     // MARK: レンズ
@@ -240,6 +311,7 @@ struct WheelView: View {
             let turn = remainder(target.angle - lens.angle, 2 * .pi)
             target.angle = lens.angle + turn
             movesClockwise = turn >= 0
+            filmPhase += turn * 0.5
         }
         lens = target
     }
@@ -254,10 +326,10 @@ struct WheelView: View {
             AnimatedValue(value: end) { end in
                 AnimatedValue(value: lens.inner) { inner in
                     AnimatedValue(value: lens.outer) { outer in
-                        Color.clear.glassEffect(
-                            .clear.tint(accent.opacity(0.35)),
-                            in: RingSector(start: start, end: max(end, start + 0.1), inner: inner, outer: outer)
-                        )
+                        let shape = RingSector(start: start, end: max(end, start + 0.1), inner: inner, outer: outer)
+                        Color.clear
+                            .glassEffect(.clear.tint(accent.opacity(0.35)), in: shape)
+                            .overlay { shape.stroke(.white.opacity(0.55), lineWidth: 0.7) }
                     }
                     .animation(lead, value: lens.outer)
                 }
@@ -294,7 +366,7 @@ struct WheelView: View {
             }
         }
         .foregroundStyle(.white)
-        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+        .shadow(color: .black.opacity(0.65), radius: 2.5, y: 1)
     }
 
     private func label(_ slot: Slot, angle: Double, radius: Double) -> some View {
