@@ -6,7 +6,7 @@ struct WheelApp: App {
 
     var body: some Scene {
         MenuBarExtra("Wheel", systemImage: "circle.circle") {
-            MenuContent(settings: appDelegate.settings)
+            MenuContent(settings: appDelegate.settings, shortcuts: appDelegate.shortcuts)
         }
 
         Window("WheelLuncher 設定", id: "settings") {
@@ -18,13 +18,30 @@ struct WheelApp: App {
         .commands {
             CommandGroup(replacing: .appSettings) { OpenSettingsButton() }
         }
+
+        Window("ショートカットを配置", id: "shortcuts") {
+            ShortcutPickerView(picker: appDelegate.shortcuts, settings: appDelegate.settings)
+        }
+        .windowResizability(.contentMinSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
     }
 }
 
 private struct MenuContent: View {
     let settings: SettingsModel
+    let shortcuts: ShortcutPickerModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        if let name = shortcuts.recentApp?.localizedName {
+            Button("\(name) のショートカットを配置…") {
+                shortcuts.start()
+                openWindow(id: "shortcuts")
+                NSApp.activate()
+            }
+            Divider()
+        }
         OpenSettingsButton()
         Button("設定ファイルを開く") { settings.openConfigFile() }
         Divider()

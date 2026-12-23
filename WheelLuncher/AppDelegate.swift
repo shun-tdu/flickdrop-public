@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         unregisterHotKey: { [weak self] in self?.unregisterHotKey() },
         enableTrackpad: { [weak self] in self?.enableTrackpad($0) ?? false }
     )
+    let shortcuts = ShortcutPickerModel()
     private var panel: NSPanel!
     private var center: NSPoint = .zero
     private var mouseMonitors: [Any] = []
@@ -43,6 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         trackpad.onBegan = { [weak self] in self?.showWheel(by: .trackpad) }
         trackpad.onEnded = { [weak self] in self?.hideWheel(by: .trackpad, runsSelection: true) }
         settings.activateTrackpad()
+        shortcuts.noteActivated(NSWorkspace.shared.frontmostApplication)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didActivateApp), name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
         // スリープするとトラックパッドとの接続が切れることがある
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil
@@ -120,6 +125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return true
         }
         return trackpad.start()
+    }
+
+    @objc private func didActivateApp(_ notification: Notification) {
+        shortcuts.noteActivated(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
     }
 
     @objc private func didWake() {

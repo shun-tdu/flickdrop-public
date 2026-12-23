@@ -155,6 +155,54 @@ final class SettingsModel {
         edit { $0.profiles.remove(at: index) }
     }
 
+    // MARK: アプリのショートカット
+
+    private func profile(bundleID: String) -> Profile? { config.profiles.first { $0.appBundleID == bundleID } }
+    func hasProfile(bundleID: String) -> Bool { profile(bundleID: bundleID) != nil }
+    func folders(bundleID: String) -> [Slot] { profile(bundleID: bundleID)?.slots.filter { $0.children != nil } ?? [] }
+
+    func hasShortcut(_ hotKey: HotKey, bundleID: String) -> Bool {
+        let slots = profile(bundleID: bundleID)?.slots ?? []
+        return (slots + slots.flatMap { $0.children ?? [] }).contains {
+            if case .keystroke(let keyCode, let modifiers) = $0.action {
+                return HotKey(keyCode: keyCode, modifiers: modifiers) == hotKey
+            }
+            return false
+        }
+    }
+
+    /// 一度に追加できる個数。まだホイールがないアプリでは、最低数を満たす必要がある
+    func addableCount(bundleID: String, folderID: UUID?) -> ClosedRange<Int> {
+        guard let profile = profile(bundleID: bundleID) else { return Self.slotRange }
+        let folder = profile.slots.first { $0.id == folderID }
+        let rest = folder.map { Self.childRange.upperBound - ($0.children?.count ?? 0) }
+            ?? Self.slotRange.upperBound - profile.slots.count
+        return min(1, max(rest, 0))...max(rest, 0)
+    }
+
+    func addShortcuts(_ slots: [Slot], bundleID: String, folderID: UUID?) -> Bool {
+        reload()
+        guard !isUnreadable, addableCount(bundleID: bundleID, folderID: folderID).contains(slots.count) else { return false }
+        if let index = config.profiles.firstIndex(where: { $0.appBundleID == bundleID }) {
+            edit { config in
+                if let folder = config.profiles[index].slots.firstIndex(where: { $0.id == folderID }) {
+                    config.profiles[index].slots[folder].children?.append(contentsOf: slots)
+                } else {
+                    config.profiles[index].slots.append(contentsOf: slots)
+                }
+            }
+        } else {
+            edit { $0.profiles.append(Profile(appBundleID: bundleID, slots: slots)) }
+        }
+        return saveError == nil
+    }
+
+    func selectProfile(bundleID: String) {
+        guard let profile = profile(bundleID: bundleID) else { return }
+        selectedProfileID = profile.id
+        fixSelection()
+    }
+
     func fixSelection() {
         if profileIndex == nil { selectedProfileID = config.profiles.first?.id }
         if selectedSlot == nil { selectedSlotID = selectedProfile?.slots.first?.id }
