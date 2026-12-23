@@ -1,0 +1,548 @@
+import AppKit
+import Observation
+import SwiftUI
+import UniformTypeIdentifiers
+
+@Observable
+final class SettingsModel {
+    static let slotRange = 2...12
+
+    private(set) var config: WheelConfig = .default
+    private(set) var isUnreadable = false
+    private(set) var hotKeyError: String?
+    private(set) var trackpadError: String?
+    private(set) var saveError: String?
+    var selectedProfileID: UUID?
+    var selectedSlotID: UUID?
+
+    private let store: SettingsStore
+    private let registerHotKey: (HotKey) -> Bool
+    private let unregisterHotKey: () -> Void
+    private let enableTrackpad: (Bool) -> Bool
+
+    init(store: SettingsStore,
+         registerHotKey: @escaping (HotKey) -> Bool,
+         unregisterHotKey: @escaping () -> Void,
+         enableTrackpad: @escaping (Bool) -> Bool) {
+        self.store = store
+        self.registerHotKey = registerHotKey
+        self.unregisterHotKey = unregisterHotKey
+        self.enableTrackpad = enableTrackpad
+        load()
+    }
+
+    // MARK: 読み書き
+
+    /// JSON を直接編集した内容を、設定画面の保存で消さないように読み直す
+    func reload() {
+        let previous = config
+        load()
+        if config.hotKey != previous.hotKey { activateHotKey() }
+        if config.opensWithTrackpad != previous.opensWithTrackpad { activateTrackpad() }
+    }
+
+    private func load() {
+        do {
+            config = Self.withUniqueIDs(try store.read())
+            isUnreadable = false
+        } catch {
+            isUnreadable = true
+        }
+        fixSelection()
+    }
+
+    func resetToDefault() {
+        do {
+            try store.resetToDefault()
+            saveError = nil
+        } catch {
+            saveError = error.localizedDescription
+        }
+        reload()
+    }
+
+    func openConfigFile() {
+        NSWorkspace.shared.open(store.fileURL)
+    }
+
+    private func edit(_ change: (inout WheelConfig) -> Void) {
+        guard !isUnreadable else { return }
+        change(&config)
+        fixSelection()
+        do {
+            try store.save(config)
+            saveError = nil
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+
+    // 手書き JSON で id ごとコピーされると、別のスロットを編集してしまう
+    private static func withUniqueIDs(_ config: WheelConfig) -> WheelConfig {
+        var config = config
+        var seen = Set<UUID>()
+        for p in config.profiles.indices {
+            if !seen.insert(config.profiles[p].id).inserted { config.profiles[p].id = UUID() }
+            for s in config.profiles[p].slots.indices
+            where !seen.insert(config.profiles[p].slots[s].id).inserted {
+                config.profiles[p].slots[s].id = UUID()
+            }
+        }
+        return config
+    }
+
+    // MARK: 起動キー
+
+    func activateHotKey() {
+        hotKeyError = registerHotKey(config.hotKey)
+            ? nil : "\(KeyNames.describe(config.hotKey)) を登録できませんでした。別のキーを選んでください。"
+    }
+
+    func setHotKey(_ hotKey: HotKey) {
+        if registerHotKey(hotKey) {
+            edit { $0.hotKey = hotKey }
+            hotKeyError = nil
+        } else {
+            activateHotKey()
+            hotKeyError = "\(KeyNames.describe(hotKey)) は登録できませんでした。他のアプリが使っている可能性があります。"
+        }
+    }
+
+    // 記録中に今の起動キーを押してもホイールが開かないようにする
+    func setRecording(_ isRecording: Bool) {
+        if isRecording { unregisterHotKey() } else { activateHotKey() }
+    }
+
+    // MARK: トラックパッド
+
+    func activateTrackpad() {
+        let succeeded = enableTrackpad(config.opensWithTrackpad)
+        trackpadError = succeeded ? nil : "トラックパッドに接続できませんでした。起動キーは使えます。"
+    }
+
+    func setOpensWithTrackpad(_ isOn: Bool) {
+        edit { $0.opensWithTrackpad = isOn }
+        activateTrackpad()
+    }
+
+    // MARK: プロファイル
+
+    private var profileIndex: Int? { config.profiles.firstIndex { $0.id == selectedProfileID } }
+    var selectedProfile: Profile? { profileIndex.map { config.profiles[$0] } }
+    var canRemoveProfile: Bool { selectedProfile?.appBundleID != nil && config.profiles.count > 1 }
+
+    func addProfile(bundleID: String) {
+        if let existing = config.profiles.first(where: { $0.appBundleID == bundleID }) {
+            selectedProfileID = existing.id
+            fixSelection()
+            return
+        }
+        let base = config.profiles.first { $0.appBundleID == nil } ?? config.profiles[0]
+        let slots = base.slots.map { Slot(label: $0.label, symbol: $0.symbol, action: $0.action) }
+        let profile = Profile(appBundleID: bundleID, slots: slots)
+        selectedProfileID = profile.id
+        edit { $0.profiles.append(profile) }
+    }
+
+    func removeProfile() {
+        guard canRemoveProfile, let index = profileIndex else { return }
+        edit { $0.profiles.remove(at: index) }
+    }
+
+    func fixSelection() {
+        if profileIndex == nil { selectedProfileID = config.profiles.first?.id }
+        if selectedSlot == nil { selectedSlotID = selectedProfile?.slots.first?.id }
+    }
+
+    // MARK: スロット
+
+    var selectedSlot: Slot? { selectedProfile?.slots.first { $0.id == selectedSlotID } }
+    var canAddSlot: Bool { (selectedProfile?.slots.count ?? .max) < Self.slotRange.upperBound }
+    var canRemoveSlot: Bool {
+        selectedSlot != nil && (selectedProfile?.slots.count ?? 0) > Self.slotRange.lowerBound
+    }
+
+    func addSlot() {
+        guard canAddSlot, let index = profileIndex else { return }
+        let slot = Slot(label: "新しい項目", symbol: "star", action: .launchApp(bundleID: ""))
+        selectedSlotID = slot.id
+        edit { $0.profiles[index].slots.append(slot) }
+    }
+
+    func removeSlot() {
+        guard canRemoveSlot, let index = profileIndex else { return }
+        let id = selectedSlotID
+        edit { $0.profiles[index].slots.removeAll { $0.id == id } }
+    }
+
+    func moveSlots(from source: IndexSet, to destination: Int) {
+        guard let index = profileIndex else { return }
+        edit { $0.profiles[index].slots.move(fromOffsets: source, toOffset: destination) }
+    }
+
+    func updateSlot(_ id: UUID, _ change: (inout Slot) -> Void) {
+        for p in config.profiles.indices {
+            guard let s = config.profiles[p].slots.firstIndex(where: { $0.id == id }) else { continue }
+            edit { change(&$0.profiles[p].slots[s]) }
+            return
+        }
+    }
+}
+
+// MARK: - 画面
+
+struct SettingsView: View {
+    @Bindable var model: SettingsModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if model.isUnreadable {
+                UnreadableConfigView(model: model)
+            } else {
+                TabView {
+                    Tab("一般", systemImage: "gearshape") { GeneralTab(model: model) }
+                    Tab("ホイール", systemImage: "circle.circle") { WheelTab(model: model) }
+                }
+            }
+            if let error = model.saveError {
+                Text("保存できませんでした: \(error)")
+                    .foregroundStyle(.red)
+                    .padding(8)
+            }
+        }
+        .frame(minWidth: 760, minHeight: 460)
+        .onAppear { model.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.reload()
+        }
+    }
+}
+
+private struct UnreadableConfigView: View {
+    let model: SettingsModel
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("設定ファイルを読めません", systemImage: "exclamationmark.triangle")
+        } description: {
+            Text("config.json の書式に誤りがあります。直すか、デフォルトに戻してください。\n戻す場合も、今のファイルは別名で残ります。")
+        } actions: {
+            Button("設定ファイルを開く") { model.openConfigFile() }
+            Button("デフォルトに戻す") { model.resetToDefault() }
+        }
+    }
+}
+
+private struct GeneralTab: View {
+    let model: SettingsModel
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("起動キー") {
+                    KeyRecorder(hotKey: model.config.hotKey, requiresModifier: true,
+                                onRecordingChange: model.setRecording, onRecord: model.setHotKey)
+                }
+                if let error = model.hotKeyError {
+                    Text(error).foregroundStyle(.red)
+                }
+            } footer: {
+                Text("押している間ホイールを表示し、離すと選択中の項目を実行します。")
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("3本指ダブルタップで開く", isOn: Binding(
+                    get: { model.config.opensWithTrackpad },
+                    set: model.setOpensWithTrackpad
+                ))
+                if let error = model.trackpadError {
+                    Text(error).foregroundStyle(.red)
+                }
+            } footer: {
+                Text("2回目に触れたまま滑らせて選び、指を離すと実行します。macOS のアクセシビリティ設定で「3本指のドラッグ」をオンにしておく必要があります。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct WheelTab: View {
+    @Bindable var model: SettingsModel
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                List(model.config.profiles, selection: $model.selectedProfileID) { profile in
+                    if let bundleID = profile.appBundleID {
+                        AppLabel(bundleID: bundleID)
+                    } else {
+                        Label("共通", systemImage: "globe")
+                    }
+                }
+                AddRemoveBar(canAdd: true, canRemove: model.canRemoveProfile,
+                             add: { if let app = PickedApp.choose() { model.addProfile(bundleID: app.bundleID) } },
+                             remove: model.removeProfile)
+            }
+            .frame(width: 180)
+            Divider()
+            VStack(spacing: 0) {
+                List(selection: $model.selectedSlotID) {
+                    ForEach(model.selectedProfile?.slots ?? []) { slot in
+                        Label {
+                            Text(slot.label)
+                        } icon: {
+                            SlotIcon(slot: slot, appIconSize: 16)
+                        }
+                    }
+                    .onMove(perform: model.moveSlots)
+                }
+                AddRemoveBar(canAdd: model.canAddSlot, canRemove: model.canRemoveSlot,
+                             add: model.addSlot, remove: model.removeSlot)
+            }
+            .frame(width: 200)
+            Divider()
+            if let slot = model.selectedSlot {
+                SlotEditor(model: model, slot: slot)
+                    .id(slot.id)
+            } else {
+                ContentUnavailableView("項目を選んでください", systemImage: "circle.circle")
+            }
+        }
+        .onChange(of: model.selectedProfileID) { model.fixSelection() }
+    }
+}
+
+private struct AddRemoveBar: View {
+    let canAdd: Bool
+    let canRemove: Bool
+    let add: () -> Void
+    let remove: () -> Void
+
+    var body: some View {
+        HStack {
+            Button("追加", systemImage: "plus", action: add).disabled(!canAdd)
+            Button("削除", systemImage: "minus", action: remove).disabled(!canRemove)
+            Spacer()
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(8)
+    }
+}
+
+// MARK: - スロットの編集
+
+private enum ActionType: String, CaseIterable {
+    case launchApp = "アプリを起動"
+    case keystroke = "ショートカット"
+    case openURL = "URL を開く"
+    case menuItem = "メニュー項目"
+    case pasteText = "定型文を貼り付け"
+
+    init(_ action: ActionKind) {
+        switch action {
+        case .launchApp: self = .launchApp
+        case .keystroke: self = .keystroke
+        case .openURL: self = .openURL
+        case .menuItem: self = .menuItem
+        case .pasteText: self = .pasteText
+        }
+    }
+
+    var initialAction: ActionKind {
+        switch self {
+        case .launchApp: .launchApp(bundleID: "")
+        case .keystroke: .keystroke(keyCode: 8, modifiers: CGEventFlags.maskCommand.rawValue) // ⌘C
+        case .openURL: .openURL("")
+        case .menuItem: .menuItem(path: [])
+        case .pasteText: .pasteText("")
+        }
+    }
+}
+
+private struct SlotEditor: View {
+    let model: SettingsModel
+    let slot: Slot
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("名前", text: Binding(
+                    get: { slot.label },
+                    set: { label in model.updateSlot(slot.id) { $0.label = label } }
+                ))
+                if ActionType(slot.action) != .launchApp {
+                    SymbolField(symbol: Binding(
+                        get: { slot.symbol },
+                        set: { symbol in model.updateSlot(slot.id) { $0.symbol = symbol } }
+                    ))
+                }
+            }
+            Section {
+                Picker("動作", selection: Binding(
+                    get: { ActionType(slot.action) },
+                    set: { type in
+                        if type != ActionType(slot.action) { setAction(type.initialAction) }
+                    }
+                )) {
+                    ForEach(ActionType.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                actionFields
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func setAction(_ action: ActionKind) {
+        model.updateSlot(slot.id) { $0.action = action }
+    }
+
+    @ViewBuilder private var actionFields: some View {
+        switch slot.action {
+        case .launchApp(let bundleID):
+            LabeledContent("アプリ") {
+                HStack {
+                    if bundleID.isEmpty {
+                        Text("未選択").foregroundStyle(.secondary)
+                    } else {
+                        AppLabel(bundleID: bundleID)
+                    }
+                    Button("選択…") {
+                        guard let app = PickedApp.choose() else { return }
+                        model.updateSlot(slot.id) {
+                            $0.label = app.name
+                            $0.action = .launchApp(bundleID: app.bundleID)
+                        }
+                    }
+                }
+            }
+        case .keystroke(let keyCode, let modifiers):
+            LabeledContent("送信するキー") {
+                KeyRecorder(hotKey: HotKey(keyCode: keyCode, modifiers: modifiers),
+                            onRecordingChange: model.setRecording) {
+                    setAction(.keystroke(keyCode: $0.keyCode, modifiers: $0.modifiers))
+                }
+            }
+        case .openURL(let url):
+            TextField("URL", text: Binding(get: { url }, set: { setAction(.openURL($0)) }),
+                      prompt: Text("https://example.com"))
+        case .menuItem(let path):
+            MenuPathField(path: path) { setAction(.menuItem(path: $0)) }
+        case .pasteText(let text):
+            TextField("定型文", text: Binding(get: { text }, set: { setAction(.pasteText($0)) }),
+                      axis: .vertical)
+                .lineLimit(3...8)
+        }
+    }
+}
+
+private struct MenuPathField: View {
+    let onChange: ([String]) -> Void
+    // 配列から毎回組み立てると、入力途中の空白や区切りが消える
+    @State private var text: String
+
+    init(path: [String], onChange: @escaping ([String]) -> Void) {
+        self.onChange = onChange
+        _text = State(initialValue: path.joined(separator: " > "))
+    }
+
+    var body: some View {
+        TextField("メニュー", text: $text, prompt: Text("ファイル > 新規ウインドウ"))
+            .onChange(of: text) {
+                onChange(text.split(separator: ">")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty })
+            }
+        Text("前面アプリのメニューに表示されている名前と、完全に同じ文字で入力してください。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+}
+
+private struct SymbolField: View {
+    @Binding var symbol: String
+    @State private var isPicking = false
+
+    private static let choices = [
+        "folder", "doc", "doc.on.doc", "doc.on.clipboard", "note.text", "calendar", "envelope", "message",
+        "phone", "video", "safari", "globe", "link", "magnifyingglass", "terminal", "chevron.left.forwardslash.chevron.right",
+        "hammer", "wrench.and.screwdriver", "gearshape", "keyboard", "command", "macwindow", "rectangle.split.2x1", "plus",
+        "xmark", "arrow.clockwise", "arrow.uturn.backward", "arrow.uturn.forward", "scissors", "pencil", "trash", "square.and.arrow.up",
+        "music.note", "play", "pause", "speaker.wave.2", "photo", "camera", "paintbrush", "book",
+        "star", "heart", "bookmark", "tag", "bell", "clock", "cart", "house",
+    ]
+
+    var body: some View {
+        LabeledContent("アイコン") {
+            HStack {
+                TextField("アイコン", text: $symbol, prompt: Text("SF Symbols の名前"))
+                    .labelsHidden()
+                Button { isPicking = true } label: {
+                    Image(systemName: symbol).frame(width: 20, height: 16)
+                }
+                .accessibilityLabel("アイコンを選ぶ")
+                .popover(isPresented: $isPicking) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(32)), count: 8)) {
+                        ForEach(Self.choices, id: \.self) { name in
+                            Button {
+                                symbol = name
+                                isPicking = false
+                            } label: {
+                                Image(systemName: name).frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(name)
+                        }
+                    }
+                    .padding()
+                }
+            }
+        }
+        if NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil {
+            Text("この名前のアイコンはありません")
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
+}
+
+// MARK: - アプリの選択
+
+private struct PickedApp {
+    let bundleID: String
+    let name: String
+
+    static func choose() -> PickedApp? {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.prompt = "選択"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier else { return nil }
+        return PickedApp(bundleID: bundleID, name: displayName(url))
+    }
+
+    static func displayName(_ url: URL) -> String {
+        let name = FileManager.default.displayName(atPath: url.path)
+        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+    }
+}
+
+private struct AppLabel: View {
+    let bundleID: String
+
+    var body: some View {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            Label {
+                Text(PickedApp.displayName(url)).lineLimit(1)
+            } icon: {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                    .resizable()
+                    .frame(width: 16, height: 16)
+            }
+        } else {
+            Label(bundleID, systemImage: "questionmark.app")
+        }
+    }
+}

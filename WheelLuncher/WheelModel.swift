@@ -1,0 +1,277 @@
+//
+//  WheelModel.swift
+//  WheelLuncher
+//
+//
+
+import AppKit
+import ApplicationServices
+import Observation
+
+enum ActionKind: Codable{
+    case launchApp(bundleID: String)
+    case openURL(String)
+    case keystroke(keyCode: UInt16, modifiers: UInt64)
+    case menuItem (path: [String])
+    case pasteText(String)
+}
+
+struct Slot: Codable, Identifiable{
+    var id = UUID()
+    var label: String
+    var symbol: String
+    var action: ActionKind
+    
+    init(label: String, symbol: String, action: ActionKind){
+        self.label = label
+        self.symbol = symbol
+        self.action = action
+    }
+    
+    init(from decoder: Decoder) throws{
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        label = try c.decode(String.self, forKey: .label)
+        symbol = try c.decode(String.self, forKey: .symbol)
+        action = try c.decode(ActionKind.self, forKey: .action)
+    }
+}
+
+struct Profile: Codable, Identifiable{
+    var id = UUID()
+    var appBundleID: String?
+    var slots:[Slot]
+    
+    init(appBundleID: String?, slots:[Slot]){
+        self.appBundleID = appBundleID
+        self.slots = slots
+    }
+    
+    init(from decoder: Decoder) throws{
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        appBundleID = try c.decodeIfPresent(String.self, forKey: .appBundleID)
+                slots = try c.decode([Slot].self, forKey: .slots)
+    }
+}
+
+/// modifiers は CGEventFlags / NSEvent.ModifierFlags 共通の生値
+struct HotKey: Codable, Equatable {
+    var keyCode: UInt16
+    var modifiers: UInt64
+
+    // Ctrl+Space は入力ソース切替と競合するので Option+Space にする
+    static let `default` = HotKey(keyCode: 49, modifiers: CGEventFlags.maskAlternate.rawValue)
+}
+
+struct WheelConfig: Codable {
+    var profiles: [Profile]
+    var hotKey: HotKey = .default
+    var opensWithTrackpad = true
+
+    static let `default` = WheelConfig(profiles: [
+        Profile(appBundleID: nil, slots: [
+            .init(label: "Finder", symbol: "folder", action: .launchApp(bundleID: "com.apple.finder")),
+            .init(label: "Safari", symbol: "safari", action: .launchApp(bundleID: "com.apple.Safari")),
+            .init(label: "Terminal", symbol: "terminal", action: .launchApp(bundleID: "com.apple.Terminal")),
+            .init(label: "メモ", symbol: "note.text", action: .launchApp(bundleID: "com.apple.Notes")),
+            .init(label: "カレンダー", symbol: "calendar", action: .launchApp(bundleID: "com.apple.iCal")),
+            .init(label: "ミュージック", symbol: "music.note", action: .launchApp(bundleID: "com.apple.Music")),
+            .init(label: "メール", symbol: "envelope", action: .launchApp(bundleID: "com.apple.mail")),
+            .init(label: "システム設定", symbol: "gearshape", action: .launchApp(bundleID: "com.apple.systempreferences")),
+        ]),
+    ])
+}
+
+extension WheelConfig {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profiles = try c.decode([Profile].self, forKey: .profiles)
+        hotKey = try c.decodeIfPresent(HotKey.self, forKey: .hotKey) ?? .default
+        opensWithTrackpad = try c.decodeIfPresent(Bool.self, forKey: .opensWithTrackpad) ?? true
+        if profiles.isEmpty {
+            throw DecodingError.dataCorruptedError(forKey: .profiles, in: c, debugDescription: "profiles が空です")
+        }
+    }
+}
+
+/// 設定は ~/Library/Application Support/Wheel/config.json。
+/// ホイールを開くたびに読み直すので、編集したら保存するだけで反映される。
+final class SettingsStore {
+    let fileURL: URL
+
+    init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("Wheel", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        fileURL = dir.appendingPathComponent("config.json")
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+            try? save(.default)
+        }
+    }
+
+    func load() -> WheelConfig {
+        guard let config = try? read() else {
+            print("Wheel: config.json を読めなかったのでデフォルトを使います")
+            return .default
+        }
+        return config
+    }
+
+    func read() throws -> WheelConfig {
+        try JSONDecoder().decode(WheelConfig.self, from: Data(contentsOf: fileURL))
+    }
+
+    func save(_ config: WheelConfig) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(config).write(to: fileURL)
+    }
+
+    /// 読めなくなった設定ファイルを別名で残してから、デフォルトを書き込む
+    func resetToDefault() throws {
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            let backup = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("config.broken-\(Int(Date().timeIntervalSince1970)).json")
+            try FileManager.default.moveItem(at: fileURL, to: backup)
+        }
+        try save(.default)
+    }
+}
+
+// MARK: - 実行部（ストラテジー）
+
+@MainActor
+protocol ActionExecuting {
+    func execute()
+}
+
+struct LaunchAppAction: ActionExecuting {
+    let bundleID: String
+    func execute() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            print("Wheel: app not found for bundle ID \(bundleID)")
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+}
+
+struct OpenURLAction: ActionExecuting {
+    let urlString: String
+    func execute() {
+        if let url = URL(string: urlString) { NSWorkspace.shared.open(url) }
+    }
+}
+
+struct KeystrokeAction: ActionExecuting {
+    let keyCode: UInt16
+    let modifiers: CGEventFlags
+    func execute() { sendKeystroke(keyCode: keyCode, modifiers: modifiers) }
+}
+
+struct PasteTextAction: ActionExecuting {
+    let text: String
+    func execute() {
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        sendKeystroke(keyCode: 9, modifiers: .maskCommand) // ⌘V
+    }
+}
+
+/// ショートカットが無いメニュー項目用。前面アプリのメニューを名前で辿って AXPress する。
+struct MenuItemAction: ActionExecuting {
+    let path: [String]
+    func execute() {
+        guard !path.isEmpty,
+              let app = NSWorkspace.shared.frontmostApplication,
+              let menuBarRef = axValue(AXUIElementCreateApplication(app.processIdentifier),
+                                       kAXMenuBarAttribute) else { return }
+        let menuBar = menuBarRef as! AXUIElement
+        guard let item = findMenuItem(in: menuBar, path: path) else {
+            print("Wheel: menu item not found: \(path)")
+            return
+        }
+        AXUIElementPerformAction(item, kAXPressAction as CFString)
+    }
+}
+
+@MainActor
+private func sendKeystroke(keyCode: UInt16, modifiers: CGEventFlags) {
+    // キー送信にはアクセシビリティ権限が必要（初回起動時に許可ダイアログが出る）
+    for keyDown in [true, false] {
+        guard let event = CGEvent(keyboardEventSource: nil,
+                                  virtualKey: CGKeyCode(keyCode),
+                                  keyDown: keyDown) else { continue }
+        event.flags = modifiers
+        event.post(tap: .cghidEventTap)
+    }
+}
+
+private func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    return value
+}
+
+private func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+    (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+}
+
+private func findMenuItem(in element: AXUIElement, path: [String]) -> AXUIElement? {
+    guard let head = path.first else { return element }
+    // メニューバー項目 → メニュー → 項目、と1段挟まるので子と孫の両方を見る
+    let candidates = axChildren(element) + axChildren(element).flatMap(axChildren)
+    for child in candidates where (axValue(child, kAXTitleAttribute) as? String) == head {
+        if path.count == 1 { return child }
+        if let found = findMenuItem(in: child, path: Array(path.dropFirst())) { return found }
+    }
+    return nil
+}
+
+// enum → ストラテジーへの変換はここ1箇所だけ（switch の網羅性チェックはここで効く）
+extension ActionKind {
+    @MainActor var executor: ActionExecuting {
+        switch self {
+        case .launchApp(let bundleID): return LaunchAppAction(bundleID: bundleID)
+        case .openURL(let url): return OpenURLAction(urlString: url)
+        case .keystroke(let keyCode, let modifiers):
+            return KeystrokeAction(keyCode: keyCode, modifiers: CGEventFlags(rawValue: modifiers))
+        case .menuItem(let path): return MenuItemAction(path: path)
+        case .pasteText(let text): return PasteTextAction(text: text)
+        }
+    }
+}
+
+// MARK: - モデル
+
+@MainActor
+@Observable
+final class WheelModel {
+    var selectedIndex: Int? = nil
+    private(set) var slots: [Slot] = WheelConfig.default.profiles[0].slots
+
+    let store: SettingsStore
+
+    init(store: SettingsStore) {
+        self.store = store
+    }
+
+    /// ホイールを開く直前に呼ぶ。設定を読み直し、前面アプリ用プロファイルがあれば切り替える。
+    func prepare(frontmostBundleID: String?) {
+        let config = store.load()
+        let profile = config.profiles.first { $0.appBundleID == frontmostBundleID }
+            ?? config.profiles.first { $0.appBundleID == nil }
+            ?? config.profiles[0]
+        slots = profile.slots.isEmpty ? WheelConfig.default.profiles[0].slots : profile.slots
+        selectedIndex = nil
+    }
+
+    func runSelected() {
+        guard let index = selectedIndex, slots.indices.contains(index) else { return }
+        slots[index].action.executor.execute()
+    }
+}
+
