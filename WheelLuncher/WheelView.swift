@@ -194,6 +194,16 @@ private struct BulgeFollower<Content: View>: View {
 }
 
 /// アプリ起動ならそのアプリのアイコン、フォルダなら中のアプリの縮小表示、それ以外は SF Symbols を出す
+nonisolated extension String {
+    var lastEmoji: String? {
+        last { character in
+            guard let first = character.unicodeScalars.first, first.properties.isEmoji else { return false }
+            // 数字や # も isEmoji なので、単独では絵文字とみなさない
+            return first.value > 0xFF || character.unicodeScalars.count > 1
+        }.map(String.init)
+    }
+}
+
 nonisolated struct TileColor {
     let color: Color
     let isLight: Bool
@@ -220,6 +230,13 @@ struct SlotIcon: View {
         let childIcons = (slot.children ?? []).compactMap(appIcon).prefix(4)
         if let icon = appIcon(slot) {
             image(icon, size: appIconSize)
+        } else if let emoji = slot.symbol.lastEmoji {
+            Text(emoji)
+                .font(.system(size: appIconSize * (tile == nil ? 0.8 : 0.52)))
+                .fixedSize()
+                .frame(width: appIconSize * 0.86, height: appIconSize * 0.86)
+                .background { if let tile { RoundedRectangle(cornerRadius: appIconSize * 0.2).fill(tile.color.gradient) } }
+                .frame(width: appIconSize, height: appIconSize)
         } else if !childIcons.isEmpty {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(appIconSize * 0.4), spacing: 1), count: 2), spacing: 1) {
                 ForEach(childIcons.indices, id: \.self) { image(childIcons[$0], size: appIconSize * 0.4) }

@@ -903,7 +903,8 @@ private struct ColorField: View {
 
     var body: some View {
         LabeledContent("色") {
-            HStack(spacing: 6) {
+            // 設定画面を最小の幅にしても、端の丸が切れない間隔
+            HStack(spacing: 2) {
                 swatch("なし", hex: nil)
                 ForEach(Self.palette, id: \.1) { swatch($0.0, hex: $0.1) }
                 ColorPicker("ほかの色", selection: Binding(
@@ -951,41 +952,82 @@ private struct SymbolField: View {
         "star", "heart", "bookmark", "tag", "bell", "clock", "cart", "house",
     ]
 
+    private static let emojis = [
+        "📁", "📂", "📄", "📝", "📋", "📎", "📌", "📅", "✉️", "💬", "📞", "📷", "🎥", "🎵", "🎧", "🔊",
+        "🌐", "🔗", "🔍", "💻", "⌨️", "🖨️", "⚙️", "🛠️", "🔒", "🔑", "🔔", "⏰", "⏱️", "💡", "🗑️", "✂️",
+        "✅", "❌", "➕", "🔄", "⭐️", "❤️", "🔥", "🚀", "🏠", "🏢", "🛒", "💰", "📚", "🎨", "🎮", "☕️",
+    ]
+
+    private enum Kind: String, CaseIterable { case symbol = "記号", emoji = "絵文字" }
+    @State private var kind = Kind.symbol
+    @FocusState private var isFocused: Bool
+
     var body: some View {
         LabeledContent("アイコン") {
             HStack {
-                TextField("アイコン", text: $symbol, prompt: Text("SF Symbols の名前"))
+                TextField("アイコン", text: Binding(get: { symbol }, set: { symbol = $0.lastEmoji ?? $0 }),
+                          prompt: Text("SF Symbols の名前か絵文字"))
                     .labelsHidden()
-                Button { isPicking = true } label: {
-                    Image(systemName: symbol).frame(width: 20, height: 16)
+                    .focused($isFocused)
+                Button {
+                    kind = symbol.lastEmoji == nil ? .symbol : .emoji
+                    isPicking = true
+                } label: {
+                    glyph(symbol).frame(width: 20, height: 16)
                 }
                 .accessibilityLabel("アイコンを選ぶ")
-                .popover(isPresented: $isPicking) {
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(32)), count: 8)) {
-                        ForEach(Self.choices, id: \.self) { name in
-                            Button {
-                                symbol = name
-                                isPicking = false
-                            } label: {
-                                Image(systemName: name).frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.borderless)
-                            .help(name)
-                        }
-                    }
-                    .padding()
-                }
+                .popover(isPresented: $isPicking) { picker }
             }
         }
-        if NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil {
+        if symbol.lastEmoji == nil, NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil {
             Text("この名前のアイコンはありません")
                 .font(.caption)
                 .foregroundStyle(.red)
         }
     }
-}
 
-// MARK: - アプリの選択
+    private var picker: some View {
+        VStack(spacing: 12) {
+            Picker("種類", selection: $kind) {
+                ForEach(Kind.allCases, id: \.self) { Text($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(32)), count: 8)) {
+                ForEach(kind == .symbol ? Self.choices : Self.emojis, id: \.self) { name in
+                    Button {
+                        symbol = name
+                        isPicking = false
+                    } label: {
+                        glyph(name).frame(width: 28, height: 28).contentShape(.rect)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(name)
+                }
+            }
+            if kind == .emoji {
+                Button("ほかの絵文字…", action: openSystemPanel)
+            }
+        }
+        .padding()
+    }
+
+    @ViewBuilder private func glyph(_ name: String) -> some View {
+        if let emoji = name.lastEmoji { Text(emoji).font(.title3) } else { Image(systemName: name) }
+    }
+
+    /// 絵文字パネルは入力中の欄に文字を入れるので、先にアイコン欄へ戻す
+    private func openSystemPanel() {
+        isPicking = false
+        Task {
+            // 一覧が閉じ切る前だと、欄に戻せない
+            try? await Task.sleep(for: .seconds(0.3))
+            isFocused = true
+            try? await Task.sleep(for: .seconds(0.1))
+            NSApp.orderFrontCharacterPalette(nil)
+        }
+    }
+}
 
 private struct PickedApp {
     let bundleID: String
