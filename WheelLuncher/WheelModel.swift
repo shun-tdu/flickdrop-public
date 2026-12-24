@@ -204,6 +204,65 @@ struct ChromeProfileAction: ActionExecuting {
     }
 }
 
+/// プロフィール画像の控え。Chrome への許可が外れてもアイコンを出せるように、自分のフォルダに置く
+@Observable
+final class ChromeProfileIcons {
+    static let shared = ChromeProfileIcons()
+
+    private let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Wheel/ChromeIcons", isDirectory: true)
+    private var icons: [String: NSImage] = [:]
+    @ObservationIgnored private var missing: Set<String> = []
+
+    func icon(directory: String) -> NSImage? {
+        let name = ChromeProfileAction.folderName(directory)
+        if let icon = icons[name] { return icon }
+        guard !name.isEmpty, !missing.contains(name) else { return nil }
+        guard let picture = NSImage(contentsOf: file(name)) else {
+            missing.insert(name)
+            return nil
+        }
+        let icon = Self.badged(picture)
+        // 描画中に監視対象を書き換えない
+        Task { icons[name] = icon }
+        return icon
+    }
+
+    /// nil を渡すと控えを消し、Chrome のアイコンに戻す
+    func update(directory: String, data: Data?) throws {
+        let name = ChromeProfileAction.folderName(directory)
+        guard !name.isEmpty else { return }
+        if let data, let picture = NSImage(data: data) {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: file(name), options: .atomic)
+            icons[name] = Self.badged(picture)
+        } else {
+            try? FileManager.default.removeItem(at: file(name))
+            missing.insert(name)
+            icons[name] = nil
+        }
+    }
+
+    private func file(_ name: String) -> URL { folder.appendingPathComponent("\(name).png") }
+
+    /// 写真だけでは何が開くか分からないので、右下に Chrome のアイコンを重ねる
+    private static func badged(_ picture: NSImage) -> NSImage {
+        let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: ChromeProfileAction.bundleID)
+        let badge = app.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        return NSImage(size: NSSize(width: 128, height: 128), flipped: false) { rect in
+            let circle = rect.insetBy(dx: 6, dy: 6)
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(ovalIn: circle).addClip()
+            let side = min(picture.size.width, picture.size.height)
+            picture.draw(in: circle, from: NSRect(x: (picture.size.width - side) / 2, y: (picture.size.height - side) / 2,
+                                                  width: side, height: side), operation: .sourceOver, fraction: 1)
+            NSGraphicsContext.restoreGraphicsState()
+            badge?.draw(in: NSRect(x: 70, y: 0, width: 58, height: 58))
+            return true
+        }
+    }
+}
+
 /// Chrome の「プロファイル」メニュー。選ぶと、開いているウインドウがあれば前に出る
 nonisolated enum ChromeProfileMenu {
     private static let titles = ["プロファイル", "Profiles"]

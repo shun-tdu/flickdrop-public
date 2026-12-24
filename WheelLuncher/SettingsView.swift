@@ -608,12 +608,13 @@ private struct SlotEditor: View {
 }
 
 nonisolated struct ChromeProfile: Hashable, Sendable {
-    static let settingsFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Google/Chrome/Local State")
+    static let chromeFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Google/Chrome", isDirectory: true)
 
     let directory: String
     let name: String
     let menuTitles: [String]
+    private let pictureFile: String?
 
     /// 設定ファイルにはメールアドレスなども入っているが、フォルダ名と表示名だけを取り出す
     init(directory: String, info: [String: Any]) {
@@ -622,12 +623,19 @@ nonisolated struct ChromeProfile: Hashable, Sendable {
         // 名前を付けていないプロファイルは、Chrome でもアカウントの表示名だけで出る
         let usesAccountName = info["is_using_default_name"] as? Bool == true && !accountNames.isEmpty
         self.directory = directory
+        pictureFile = (info["gaia_picture_file_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         name = usesAccountName ? accountNames.last! : localName
         menuTitles = accountNames.map { "\($0) (\(localName))" } + [localName] + (usesAccountName ? accountNames : [])
     }
 
-    static func loadAll(from file: URL = settingsFile) throws -> [ChromeProfile] {
-        let data = try Data(contentsOf: file)
+    /// 画像が設定されていなければ nil
+    func picture(in folder: URL) throws -> Data? {
+        guard let pictureFile else { return nil }
+        return try Data(contentsOf: folder.appendingPathComponent(directory).appendingPathComponent(pictureFile))
+    }
+
+    static func loadAll(from folder: URL = chromeFolder) throws -> [ChromeProfile] {
+        let data = try Data(contentsOf: folder.appendingPathComponent("Local State"))
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let profile = root["profile"] as? [String: Any],
               let cache = profile["info_cache"] as? [String: [String: Any]] else { return [] }
@@ -645,6 +653,8 @@ private struct ChromeProfileFields: View {
 
     @State private var profiles: [ChromeProfile]?
     @State private var failure: String?
+    @State private var chromeFolder = ChromeProfile.chromeFolder
+    @State private var needsPicture = false
 
     private var folderName: String { ChromeProfileAction.folderName(directory) }
 
@@ -665,17 +675,20 @@ private struct ChromeProfileFields: View {
                         Text(isDuplicated ? "\(profile.name)（\(profile.directory)）" : profile.name).tag(profile.directory)
                     }
                 }
+                if needsPicture {
+                    LabeledContent("アイコン") {
+                        Button("プロフィール画像を読み込む…") { chooseFolder() }
+                    }
+                    caption("画像を使うには、macOS の許可が必要です。ボタンを押し、「Chrome」フォルダのまま「開く」を押してください。")
+                }
             } else if profiles != nil {
                 LabeledContent("プロファイル") {
                     HStack {
                         Text(folderName.isEmpty ? "未選択" : name.isEmpty ? folderName : name).foregroundStyle(.secondary)
-                        Button("Chrome の設定を読み込む…") { chooseFile() }
+                        Button("Chrome の設定を読み込む…") { chooseFolder() }
                     }
                 }
-                Text(failure ?? "一覧を出すには、macOS の許可が必要です。ボタンを押し、「Local State」を選んで開いてください。")
-                    .font(.caption)
-                    .foregroundStyle(failure == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
-                    .fixedSize(horizontal: false, vertical: true)
+                caption("一覧を出すには、macOS の許可が必要です。ボタンを押し、「Chrome」フォルダのまま「開く」を押してください。")
                 DisclosureGroup("手動で指定") {
                     TextField("フォルダ名", text: Binding(
                         get: { directory }, set: { onChange(.chromeProfile(directory: $0, name: name, menuTitles: nil), nil) }
@@ -696,15 +709,40 @@ private struct ChromeProfileFields: View {
         .task { await load() }
     }
 
+    private func caption(_ text: String) -> some View {
+        Text(failure ?? text)
+            .font(.caption)
+            .foregroundStyle(failure == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func choose(_ profile: ChromeProfile, label: String?) {
         onChange(.chromeProfile(directory: profile.directory, name: profile.name, menuTitles: profile.menuTitles), label)
+        updateIcon(profile)
+    }
+
+    private func updateIcon(_ profile: ChromeProfile) {
+        let folder = chromeFolder
+        Task {
+            do {
+                let data = try await Task.detached { try profile.picture(in: folder) }.value
+                try ChromeProfileIcons.shared.update(directory: profile.directory, data: data)
+                needsPicture = false
+            } catch {
+                // 控えがあれば、読み直せなくてもそのまま使える
+                needsPicture = ChromeProfileIcons.shared.icon(directory: profile.directory) == nil
+            }
+        }
     }
 
     private func show(_ loaded: [ChromeProfile]) {
         profiles = loaded
         // フォルダ名だけで指定した項目に、メニューで探すための名前を補う
-        if menuTitles == nil, let profile = loaded.first(where: { $0.directory == folderName }) {
+        guard let profile = loaded.first(where: { $0.directory == folderName }) else { return }
+        if menuTitles == nil {
             choose(profile, label: nil)
+        } else {
+            updateIcon(profile)
         }
     }
 
@@ -713,18 +751,21 @@ private struct ChromeProfileFields: View {
         show(await Task.detached { (try? ChromeProfile.loadAll()) ?? [] }.value)
     }
 
-    /// 自分で選んだファイルなら、macOS が読み取りを許可する
-    private func chooseFile() {
+    /// 自分で選んだフォルダなら、macOS が中の読み取りを許可する
+    private func chooseFolder() {
         let panel = NSOpenPanel()
-        panel.directoryURL = ChromeProfile.settingsFile
-        panel.message = "「Local State」を選んで開いてください。プロファイルの一覧を読み取ります。"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = ChromeProfile.chromeFolder
+        panel.message = "「Chrome」フォルダのまま「開く」を押してください。プロファイルの一覧と画像だけを読み取ります。"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let loaded = try ChromeProfile.loadAll(from: url)
-            failure = loaded.isEmpty ? "選んだファイルにプロファイルの一覧がありません。「Local State」を選んでください。" : nil
+            chromeFolder = url
+            failure = loaded.isEmpty ? "プロファイルの一覧が見つかりませんでした。" : nil
             show(loaded)
         } catch {
-            failure = "読み取れませんでした: \(error.localizedDescription)"
+            failure = "読み取れませんでした。「Chrome」フォルダを選んでください: \(error.localizedDescription)"
         }
     }
 }

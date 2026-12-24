@@ -223,7 +223,9 @@ struct SlotIcon: View {
         let bundleID: String
         switch slot.action {
         case .launchApp(let id): bundleID = id
-        case .chromeProfile: bundleID = ChromeProfileAction.bundleID
+        case .chromeProfile(let directory, _, _):
+            if let icon = ChromeProfileIcons.shared.icon(directory: directory) { return icon }
+            bundleID = ChromeProfileAction.bundleID
         default: return nil
         }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
