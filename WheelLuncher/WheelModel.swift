@@ -15,6 +15,8 @@ enum ActionKind: Codable{
     case menuItem (path: [String])
     case pasteText(String)
     case folder(slots: [Slot])
+    case openFile(path: String)
+    case runShortcut(id: String, name: String)
     /// menuTitles は Chrome の「プロファイル」メニューに出うる名前。手動で指定したときは nil
     case chromeProfile(directory: String, name: String, menuTitles: [String]?)
 }
@@ -320,6 +322,58 @@ struct OpenURLAction: ActionExecuting {
     }
 }
 
+struct OpenFileAction: ActionExecuting {
+    let path: String
+    func execute() {
+        guard !path.isEmpty, NSWorkspace.shared.open(URL(fileURLWithPath: path)) else { return NSSound.beep() }
+    }
+}
+
+struct RunShortcutAction: ActionExecuting {
+    let id: String
+    func execute() {
+        guard !id.isEmpty else { return }
+        let process = Process()
+        process.executableURL = ShortcutsLibrary.command
+        process.arguments = ["run", id]
+        process.terminationHandler = { finished in
+            if finished.terminationStatus != 0 { DispatchQueue.main.async { NSSound.beep() } }
+        }
+        do { try process.run() } catch { NSSound.beep() }
+    }
+}
+
+/// macOS の「ショートカット」App に登録されているもの
+nonisolated enum ShortcutsLibrary {
+    static let command = URL(fileURLWithPath: "/usr/bin/shortcuts")
+
+    struct Entry: Hashable, Sendable {
+        let id: String
+        let name: String
+    }
+
+    static func load() throws -> [Entry] {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = command
+        process.arguments = ["list", "--show-identifiers"]
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return parse(String(decoding: data, as: UTF8.self))
+    }
+
+    /// 1行に「名前 (識別子)」の形で並ぶ。名前にも括弧が入りうる
+    static func parse(_ text: String) -> [Entry] {
+        text.split(separator: "\n").compactMap { line in
+            guard line.hasSuffix(")"), let open = line.range(of: " (", options: .backwards) else { return nil }
+            let id = String(line[open.upperBound...].dropLast())
+            return UUID(uuidString: id) == nil ? nil : Entry(id: id, name: String(line[..<open.lowerBound]))
+        }
+    }
+}
+
 nonisolated enum AppAccess {
     static var allowsAllApps: Bool { check(kAXTrustedCheckTargetAllApplications, prompts: false) }
 
@@ -473,6 +527,8 @@ extension ActionKind {
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
         case .folder: return nil
+        case .openFile(let path): return OpenFileAction(path: path)
+        case .runShortcut(let id, _): return RunShortcutAction(id: id)
         case .chromeProfile(let directory, let name, let menuTitles):
             return ChromeProfileAction(directory: directory, menuTitles: menuTitles ?? [name])
         }

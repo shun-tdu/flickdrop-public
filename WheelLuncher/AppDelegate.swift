@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enableTrackpad: { [weak self] in self?.enableTrackpad($0) ?? false }
     )
     let shortcuts = ShortcutPickerModel()
+    /// ウインドウは SwiftUI からしか開けないので、メニューバーのアイコンが表示されたときに受け取る
+    var openSettings: (() -> Void)?
     private var panel: NSPanel!
     private var center: NSPoint = .zero
     private var mouseMonitors: [Any] = []
@@ -47,6 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didActivateApp), name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: nil
+        )
         // スリープするとトラックパッドとの接続が切れることがある
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil
@@ -55,6 +60,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // 設定ウィンドウを閉じても常駐を続ける
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // メニューバーのアイコンが隠れていても設定を開けるように、もう一度起動されたら設定を出す
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openSettings?()
+        return false
+    }
+
+    // MARK: Dock
+
+    private static func isDocumentLike(_ window: NSWindow) -> Bool {
+        window.styleMask.contains(.titled) && !(window is NSPanel)
+    }
+
+    // ウインドウを開くときに Dock へ出しているので、すべて閉じたら戻す
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, Self.isDocumentLike(window) else { return }
+        let hasOthers = NSApp.windows.contains {
+            $0 !== window && Self.isDocumentLike($0) && ($0.isVisible || $0.isMiniaturized)
+        }
+        if !hasOthers { NSApp.setActivationPolicy(.accessory) }
+    }
 
     // ホットキーの押下／解放を拾う
     private func installHotKeyHandler() {

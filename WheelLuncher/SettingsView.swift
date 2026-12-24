@@ -551,10 +551,12 @@ private struct AddRemoveBar: View {
 
 private enum ActionType: String, CaseIterable {
     case launchApp = "アプリを起動"
-    case keystroke = "ショートカット"
+    case openFile = "ファイルやフォルダを開く"
     case openURL = "URL を開く"
+    case keystroke = "ショートカットキー"
     case menuItem = "メニュー項目"
     case pasteText = "定型文を貼り付け"
+    case runShortcut = "ショートカット App を実行"
     case chromeProfile = "Chrome のプロファイルを開く"
     case folder = "フォルダ"
 
@@ -566,6 +568,8 @@ private enum ActionType: String, CaseIterable {
         case .menuItem: self = .menuItem
         case .pasteText: self = .pasteText
         case .folder: self = .folder
+        case .openFile: self = .openFile
+        case .runShortcut: self = .runShortcut
         case .chromeProfile: self = .chromeProfile
         }
     }
@@ -578,6 +582,8 @@ private enum ActionType: String, CaseIterable {
         case .menuItem: .menuItem(path: [])
         case .pasteText: .pasteText("")
         case .folder: .folder(slots: [])
+        case .openFile: .openFile(path: "")
+        case .runShortcut: .runShortcut(id: "", name: "")
         case .chromeProfile: .chromeProfile(directory: "", name: "", menuTitles: nil)
         }
     }
@@ -649,6 +655,19 @@ private struct SlotEditor: View {
         model.updateSlot(slot.id) { $0.action = action }
     }
 
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.prompt = "選択"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        model.updateSlot(slot.id) {
+            $0.label = PickedApp.displayName(url)
+            // 自分で選んだアイコンは残す
+            if ["star", "folder", "doc"].contains($0.symbol) { $0.symbol = url.hasDirectoryPath ? "folder" : "doc" }
+            $0.action = .openFile(path: url.path)
+        }
+    }
+
     @ViewBuilder private var actionFields: some View {
         switch slot.action {
         case .launchApp(let bundleID):
@@ -666,6 +685,30 @@ private struct SlotEditor: View {
                             $0.action = .launchApp(bundleID: app.bundleID)
                         }
                     }
+                }
+            }
+        case .openFile(let path):
+            LabeledContent("場所") {
+                HStack {
+                    Text(path.isEmpty ? "未選択" : (path as NSString).abbreviatingWithTildeInPath)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(path)
+                    Button("選択…", action: chooseFile)
+                }
+            }
+            if !path.isEmpty, !FileManager.default.fileExists(atPath: path) {
+                Text("見つかりません。移動したか、名前が変わった可能性があります。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        case .runShortcut(let id, let name):
+            ShortcutField(id: id, name: name) { entry in
+                model.updateSlot(slot.id) {
+                    $0.label = entry.name
+                    if $0.symbol == "star" { $0.symbol = "bolt" }
+                    $0.action = .runShortcut(id: entry.id, name: entry.name)
                 }
             }
         case .keystroke(let keyCode, let modifiers):
@@ -704,6 +747,46 @@ private struct SlotEditor: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+private struct ShortcutField: View {
+    let id: String
+    let name: String
+    let onPick: (ShortcutsLibrary.Entry) -> Void
+
+    @State private var entries: [ShortcutsLibrary.Entry] = []
+    @State private var isLoading = true
+
+    var body: some View {
+        Group {
+            if isLoading {
+                LabeledContent("ショートカット") { ProgressView().controlSize(.small) }
+            } else {
+                Picker("ショートカット", selection: Binding(
+                    get: { id }, set: { id in entries.first { $0.id == id }.map(onPick) }
+                )) {
+                    if !entries.contains(where: { $0.id == id }) {
+                        Text(id.isEmpty ? "未選択" : "\(name)（見つかりません）").tag(id)
+                    }
+                    ForEach(entries, id: \.self) { Text($0.name).tag($0.id) }
+                }
+                HStack {
+                    Text(entries.isEmpty ? "「ショートカット」App に、まだ何も登録されていません。" : "「ショートカット」App で作ったものを実行します。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("App を開く") { LaunchAppAction(bundleID: "com.apple.shortcuts").execute() }
+                    Button("読み直す") { Task { await load() } }
+                }
+            }
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        entries = await Task.detached { (try? ShortcutsLibrary.load()) ?? [] }.value
+        isLoading = false
     }
 }
 
