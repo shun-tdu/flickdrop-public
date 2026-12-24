@@ -4,11 +4,15 @@ import QuickLookThumbnailing
 struct DialItem: Identifiable {
     let id: String
     let title: String
-    let detail: String
+    var detail: String
     /// プレビューに使うファイル。中身が手元にないときは nil
-    let previewURL: URL?
-    var isFolder = false
-    let run: () -> Void
+    var previewURL: URL?
+    /// 絵では見分けられないものに使う、色と頭文字を付ける台紙の記号
+    var symbol: String?
+    /// 真ん中に出す本文
+    var text: String?
+    var image: NSImage?
+    var run: () -> Void
 }
 
 /// 指を回して一覧から1件を選ぶ。角度だけを見るので、小さな円でも回せる
@@ -118,15 +122,43 @@ final class Dial {
         for k in max(index - 9, 0)..<min(index + 10, items.count) {
             let item = items[k]
             guard images[item.id] == nil else { continue }
-            images[item.id] = NSWorkspace.shared.icon(forFile: item.id)
+            if let url = item.previewURL, let thumbnail = Thumbnails.cached(url) {
+                images[item.id] = thumbnail
+                continue
+            }
+            images[item.id] = item.image ?? NSWorkspace.shared.icon(forFile: item.id)
             guard let url = item.previewURL else { continue }
-            let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 110, height: 110), scale: 2,
-                                                       representationTypes: .thumbnail)
             Task { [weak self] in
-                guard let thumbnail = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return }
-                self?.images[item.id] = thumbnail.nsImage
+                guard let thumbnail = await Thumbnails.load(url) else { return }
+                self?.images[item.id] = thumbnail
             }
         }
+    }
+}
+
+/// Finder と同じ、ファイルの中身の縮小表示。開くたびに作り直さないように使い回す
+enum Thumbnails {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 500
+        return cache
+    }()
+
+    // 上書き保存されたら作り直せるように、更新日時も含める
+    private static func key(_ url: URL) -> NSString {
+        let date = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        return "\(url.path)\n\(date?.timeIntervalSince1970 ?? 0)" as NSString
+    }
+
+    static func cached(_ url: URL) -> NSImage? { cache.object(forKey: key(url)) }
+
+    @discardableResult static func load(_ url: URL) async -> NSImage? {
+        if let thumbnail = cached(url) { return thumbnail }
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 110, height: 110), scale: 2,
+                                                   representationTypes: .thumbnail)
+        guard let thumbnail = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage else { return nil }
+        cache.setObject(thumbnail, forKey: key(url))
+        return thumbnail
     }
 }
 
@@ -136,6 +168,18 @@ extension Dial {
         let date: Date
         let isLocal: Bool
         let isFolder: Bool
+    }
+
+    static func elapsed(since date: Date) -> String {
+        guard date.timeIntervalSinceNow < -5 else { return "たった今" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "ja_JP")
+        return formatter.localizedString(for: date, relativeTo: .now)
+    }
+
+    /// iCloud 上にしかないファイルは、プレビューのためだけにダウンロードさせない
+    static func isDownloaded(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus != .notDownloaded
     }
 
     static func isBrowsable(_ path: String) -> Bool {
@@ -149,13 +193,11 @@ extension Dial {
         Task {
             // macOS の許可の確認が出ている間は戻ってこないので、画面を止めないように裏で読む
             let entries = await Task.detached { try? Self.entries(in: path, sortsByName: sortsByName) }.value
-            let formatter = RelativeDateTimeFormatter()
-            formatter.locale = Locale(identifier: "ja_JP")
             show((entries ?? []).map { entry in
                 DialItem(id: entry.url.path, title: entry.url.lastPathComponent,
-                         detail: formatter.localizedString(for: min(entry.date, .now), relativeTo: .now),
+                         detail: Self.elapsed(since: entry.date),
                          previewURL: entry.isLocal && !entry.isFolder ? entry.url : nil,
-                         isFolder: entry.isFolder,
+                         symbol: entry.isFolder ? "folder.fill" : nil,
                          run: { OpenFileAction(path: entry.url.path).execute() })
             }, emptyMessage: entries == nil ? "読めませんでした" : "空のフォルダ")
         }

@@ -533,7 +533,7 @@ private struct Ripple: View {
     }
 }
 
-/// フォルダは見た目がどれも同じなので、色と頭文字で見分けられるようにする
+/// フォルダや文字は見た目がどれも同じなので、色と頭文字で見分けられるようにする
 private struct DialIcon: View {
     let item: DialItem
     let index: Int
@@ -542,8 +542,8 @@ private struct DialIcon: View {
     let appearance: Appearance
 
     var body: some View {
-        if item.isFolder, appearance.dialFolderColors || appearance.dialFolderInitials {
-            Image(systemName: "folder.fill")
+        if let symbol = item.symbol, appearance.dialFolderColors || appearance.dialFolderInitials {
+            Image(systemName: symbol)
                 .resizable()
                 .scaledToFit()
                 .foregroundStyle(Self.color(index, appearance).gradient)
@@ -553,13 +553,14 @@ private struct DialIcon: View {
                             .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
                             .foregroundStyle(.black.opacity(0.75))
                             // フォルダのつまみの分だけ、中央より下に見える
-                            .offset(y: size * 0.05)
+                            .offset(y: symbol == "folder.fill" ? size * 0.05 : 0)
                     }
                 }
         } else {
             Image(nsImage: image)
                 .resizable()
                 .scaledToFit()
+                .foregroundStyle(.white)
         }
     }
 
@@ -605,7 +606,13 @@ private struct DialCenter: View {
     var body: some View {
         VStack(spacing: 5) {
             if let item = dial.selected, appearance.dialNameList {
-                if !item.isFolder, let image = dial.images[item.id] {
+                if let text = item.text {
+                    Text(text)
+                        .font(.system(size: 10))
+                        .lineLimit(3)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 108, height: 39, alignment: .bottomLeading)
+                } else if item.symbol == nil, let image = dial.images[item.id] {
                     Image(nsImage: image)
                         .resizable()
                         .scaledToFit()
@@ -613,7 +620,7 @@ private struct DialCenter: View {
                         .frame(width: 84, height: 50)
                         .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
                 }
-                nameList(reach: item.isFolder ? 2 : 1, detail: item.detail)
+                nameList(reach: item.symbol != nil && item.text == nil ? 2 : 1, detail: item.detail)
             } else if let item = dial.selected {
                 if let image = dial.images[item.id] {
                     DialIcon(item: item, index: dial.index, image: image, size: 92, appearance: appearance)
@@ -667,7 +674,7 @@ private struct DialCenter: View {
                 ForEach(max(dial.index - 4, 0)..<min(dial.index + 5, dial.items.count), id: \.self) { k in
                     let distance = abs(k - dial.index)
                     HStack(spacing: 5) {
-                        if dial.items[k].isFolder, appearance.dialFolderColors {
+                        if dial.items[k].symbol != nil, appearance.dialFolderColors {
                             Circle().fill(DialIcon.color(k, appearance)).frame(width: 6, height: 6)
                         }
                         Text(dial.items[k].title)

@@ -56,6 +56,7 @@ final class SettingsModel {
             if Self.encoded(loaded.profiles) != Self.encoded(config.profiles) { clearHistory() }
             config = loaded
             isUnreadable = false
+            updateClipboardRecording()
         } catch {
             isUnreadable = true
         }
@@ -92,6 +93,7 @@ final class SettingsModel {
 
     private func save() {
         fixSelection()
+        updateClipboardRecording()
         do {
             try store.save(config)
             saveError = nil
@@ -210,6 +212,19 @@ final class SettingsModel {
 
     func setAppearance(_ element: WritableKeyPath<Appearance, Bool>, _ isOn: Bool) {
         edit { $0.appearance[keyPath: element] = isOn }
+    }
+
+    func setRecordsClipboard(_ isOn: Bool) {
+        edit { $0.recordsClipboard = isOn }
+    }
+
+    var usesClipboardHistory: Bool {
+        config.profiles.contains { $0.slots.contains { if case .clipboardHistory = $0.action { true } else { false } } }
+    }
+
+    /// 履歴を使う項目がないのに、コピーした内容を覚えておかない
+    private func updateClipboardRecording() {
+        ClipboardHistory.shared.setRecording(config.recordsClipboard && usesClipboardHistory)
     }
 
     func setDialScrollSpeed(_ speed: Double) {
@@ -485,14 +500,31 @@ private struct GeneralTab: View {
                     Text(scrollSpeedDetail)
                 }
             }
+            Section {
+                Toggle("コピーした内容を記録", isOn: Binding(
+                    get: { model.config.recordsClipboard }, set: model.setRecordsClipboard
+                ))
+                if model.usesClipboardHistory {
+                    ClipboardStatus(isOn: model.config.recordsClipboard)
+                    LabeledContent("\(ClipboardHistory.shared.entries.count) 件を記録中") {
+                        Button("履歴を消す") { ClipboardHistory.shared.clear() }
+                            .disabled(ClipboardHistory.shared.entries.isEmpty)
+                    }
+                }
+            } header: {
+                Text("クリップボードの履歴")
+            } footer: {
+                Text("ホイールに「クリップボードの履歴」の項目がある間だけ、コピーしたものを30件まで記録します。ファイルやフォルダは場所だけを覚えるので、移動や削除をすると貼り付けられません。記録はディスクに保存せず、オフにするかアプリを終了すると消えます。パスワード管理アプリなどが「記録しないで」と伝えた内容は記録しませんが、その印がないパスワードは残ります。")
+                    .foregroundStyle(.secondary)
+            }
             Section("ホイールの見た目") {
                 appearanceToggle("水面の光", "ガラスの中で淡い光がゆらぎます。", \.waterLight)
                 appearanceToggle("選択時の波紋", "選ぶ項目が変わると、そこから波紋が広がります。", \.ripple)
                 appearanceToggle("ゼリーの揺れ", "指の方向へ輪がたわみ、止めると揺れて戻ります。", \.jelly)
                 appearanceToggle("アイコンが指についてくる", "選んだアイコンが指の側へ寄り、隣は少しよけます。", \.iconsFollowFinger)
                 appearanceToggle("ダイヤルの真ん中に名前の一覧", "選んでいる項目の前後の名前も並べます。", \.dialNameList)
-                appearanceToggle("ダイヤルのフォルダを色分け", "10件で色が1周するので、どれだけ進んだか分かります。", \.dialFolderColors)
-                appearanceToggle("ダイヤルのフォルダに頭文字", "フォルダのアイコンに、名前の最初の文字を付けます。", \.dialFolderInitials)
+                appearanceToggle("ダイヤルのフォルダや文字を色分け", "10件で色が1周するので、どれだけ進んだか分かります。", \.dialFolderColors)
+                appearanceToggle("ダイヤルのフォルダや文字に頭文字", "アイコンに、名前や本文の最初の文字を付けます。", \.dialFolderInitials)
             }
             PermissionSection()
             BackupSection(model: model)
@@ -530,6 +562,7 @@ private struct GeneralTab: View {
 enum PrivacyPane: String {
     case accessibility = "Privacy_Accessibility"
     case filesAndFolders = "Privacy_FilesAndFolders"
+    case pasteboard = "Privacy_Pasteboard"
 
     func open() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(rawValue)")!)
@@ -576,6 +609,23 @@ private struct PermissionSection: View {
             while !Task.isCancelled {
                 access = Self.currentAccess
                 try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+}
+
+private struct ClipboardStatus: View {
+    let isOn: Bool
+
+    var body: some View {
+        if !isOn {
+            Text("記録がオフです。「一般」タブでオンにできます。").font(.caption).foregroundStyle(.orange)
+        } else if ClipboardHistory.shared.isBlocked {
+            LabeledContent {
+                Button("許可画面を開く") { PrivacyPane.pasteboard.open() }
+            } label: {
+                Label("クリップボードを読めません", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("システム設定で、WheelLuncher のほかのアプリからのペーストを「許可」にしてください。「確認」のままだとコピーのたびに確認が出るので、記録を止めています。")
             }
         }
     }
@@ -841,6 +891,7 @@ private enum ActionType: String, CaseIterable {
     case keystroke = "ショートカットキー"
     case menuItem = "メニュー項目"
     case pasteText = "定型文を貼り付け"
+    case clipboardHistory = "クリップボードの履歴"
     case runShortcut = "ショートカット App を実行"
     case chromeProfile = "Chrome のプロファイルを開く"
     case folder = "フォルダ"
@@ -853,6 +904,7 @@ private enum ActionType: String, CaseIterable {
         case .openURL: self = .openURL
         case .menuItem: self = .menuItem
         case .pasteText: self = .pasteText
+        case .clipboardHistory: self = .clipboardHistory
         case .folder: self = .folder
         case .openFile: self = .openFile
         case .runShortcut: self = .runShortcut
@@ -868,6 +920,7 @@ private enum ActionType: String, CaseIterable {
         case .openURL: .openURL("")
         case .menuItem: .menuItem(path: [])
         case .pasteText: .pasteText("")
+        case .clipboardHistory: .clipboardHistory
         case .folder: .folder(slots: [])
         case .openFile: .openFile(path: "")
         case .runShortcut: .runShortcut(id: "", name: "")
@@ -886,7 +939,7 @@ private struct SlotEditor: View {
     private var availableTypes: [ActionType] {
         ActionType.allCases.filter {
             switch $0 {
-            case .folder: !model.isChildSelected
+            case .folder, .clipboardHistory: !model.isChildSelected
             case .commonWheel: !model.isChildSelected && model.selectedProfile?.appBundleID != nil
             default: true
             }
@@ -943,11 +996,18 @@ private struct SlotEditor: View {
                 $0.action = .commonWheel
             }
         }
+        if type == .clipboardHistory {
+            return model.updateSlot(slot.id, isTyping: false) {
+                if $0.label == "新しい項目" { $0.label = "履歴" }
+                $0.symbol = "clipboard"
+                $0.action = .clipboardHistory
+            }
+        }
         guard type == .folder else {
             return model.updateSlot(slot.id, isTyping: false) { $0.action = type.initialAction }
         }
         // 元の動作を失わないように、最初の中身として残す
-        let original = slot.duplicated()
+        let original = slot.fitsInFolder ? slot.duplicated() : .placeholder()
         model.updateSlot(slot.id, isTyping: false) {
             $0.symbol = "folder"
             $0.action = .folder(slots: [original])
@@ -994,6 +1054,11 @@ private struct SlotEditor: View {
             Text("選ぶと、共通ホイールの項目が外側に開きます。共通ホイールを変えると、ここにも反映されます。フォルダは2段までなので、共通ホイールの中のフォルダは出ません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        case .clipboardHistory:
+            Text("ホイールで輪の外まで押し出すと、コピーした文字、画像、ファイルなどを新しい順に回して選べます。離すと貼り付けます。輪の中で離すと、一番新しいものを貼り付けます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ClipboardStatus(isOn: model.config.recordsClipboard)
         case .openFile(let path):
             LabeledContent("場所") {
                 HStack {

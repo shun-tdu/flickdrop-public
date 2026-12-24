@@ -19,6 +19,7 @@ enum ActionKind: Codable{
     case runShortcut(id: String, name: String)
     /// 開くときに、共通ホイールの項目を中身とするフォルダに置き換わる
     case commonWheel
+    case clipboardHistory
     /// menuTitles は Chrome の「プロファイル」メニューに出うる名前。手動で指定したときは nil
     case chromeProfile(directory: String, name: String, menuTitles: [String]?)
 }
@@ -65,16 +66,16 @@ extension Slot {
     /// 前面のアプリを操作するので、そのアプリへの許可が要る
     var controlsFrontApp: Bool {
         switch action {
-        case .keystroke, .menuItem, .pasteText: true
+        case .keystroke, .menuItem, .pasteText, .clipboardHistory: true
         case .folder(let slots): slots.contains(where: \.controlsFrontApp)
         default: false
         }
     }
 
-    /// 階層は2段までなので、フォルダはフォルダに入れられない
+    /// 階層は2段までなので、外側に開くものはフォルダに入れられない
     var fitsInFolder: Bool {
         switch action {
-        case .folder, .commonWheel: false
+        case .folder, .commonWheel, .clipboardHistory: false
         default: true
         }
     }
@@ -82,6 +83,7 @@ extension Slot {
     func duplicated() -> Slot {
         var copy = Slot(label: label, symbol: symbol, action: action)
         copy.color = color
+        copy.sortsByName = sortsByName
         copy.children = children?.map { $0.duplicated() }
         return copy
     }
@@ -144,6 +146,7 @@ struct WheelConfig: Codable {
     var opensWithTrackpad = true
     /// ダイヤルを、マウスの1段で何件進めるか
     var dialScrollSpeed = 1.0
+    var recordsClipboard = true
     var appearance = Appearance()
 
     static let `default` = WheelConfig(profiles: [
@@ -167,6 +170,7 @@ extension WheelConfig {
         hotKey = try c.decodeIfPresent(HotKey.self, forKey: .hotKey) ?? .default
         opensWithTrackpad = try c.decodeIfPresent(Bool.self, forKey: .opensWithTrackpad) ?? true
         dialScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .dialScrollSpeed) ?? 1
+        recordsClipboard = try c.decodeIfPresent(Bool.self, forKey: .recordsClipboard) ?? true
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? Appearance()
         if profiles.isEmpty {
             throw DecodingError.dataCorruptedError(forKey: .profiles, in: c, debugDescription: "profiles が空です")
@@ -482,11 +486,18 @@ struct PasteTextAction: ActionExecuting {
     let text: String
     func execute() {
         guard !text.isEmpty else { return }
+        PasteAction(contents: ClipboardContents(text: text)).execute()
+    }
+}
+
+struct PasteAction: ActionExecuting {
+    let contents: ClipboardContents
+    func execute() {
         let pasteboard = NSPasteboard.general
         let saved = ClipboardContents(pasteboard)
-        let changeCount = Self.place(text, on: pasteboard)
+        let changeCount = Self.place(contents, on: pasteboard)
         Task {
-            // 貼り付けられなかったときは、手で貼れるように定型文を残す
+            // 貼り付けられなかったときは、手で貼れるように内容を残す
             guard await FrontApp.perform(HotKey(keyCode: 9, modifiers: CGEventFlags.maskCommand.rawValue)) else { return } // ⌘V
             // 貼り付けの完了は分からないので、アプリが読み終わるまで待つ
             try? await Task.sleep(for: .seconds(0.6))
@@ -494,23 +505,62 @@ struct PasteTextAction: ActionExecuting {
         }
     }
 
-    static func place(_ text: String, on pasteboard: NSPasteboard) -> Int {
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(text, forType: .string)
+    static func place(_ contents: ClipboardContents, on pasteboard: NSPasteboard) -> Int {
+        let items = contents.pasteboardItems
         // クリップボード履歴アプリに、一時的な内容だと伝える慣習の印
-        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        pasteboard.writeObjects([item])
+        items.first?.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pasteboard.clearContents()
+        pasteboard.writeObjects(items)
         return pasteboard.changeCount
     }
 }
 
-struct ClipboardContents {
-    private let items: [[NSPasteboard.PasteboardType: Data]]
+struct ClipboardContents: Equatable {
+    private var items: [[NSPasteboard.PasteboardType: Data]]
+    /// コピー元が一番に勧める形式
+    private(set) var firstType: NSPasteboard.PasteboardType?
 
-    init(_ pasteboard: NSPasteboard) {
-        items = (pasteboard.pasteboardItems ?? []).map { item in
-            Dictionary(uniqueKeysWithValues: Set(item.types).compactMap { type in item.data(forType: type).map { (type, $0) } })
+    init(text: String) {
+        items = [[.string: Data(text.utf8)]]
+        firstType = .string
+    }
+
+    init(_ pasteboard: NSPasteboard, maxBytes: Int = .max) {
+        items = []
+        var bytes = 0
+        for item in pasteboard.pasteboardItems ?? [] {
+            var contents: [NSPasteboard.PasteboardType: Data] = [:]
+            // promised は受け取った時点で書き出しが始まる、ドラッグ用の形式
+            for type in item.types where contents[type] == nil && !type.rawValue.contains("promised") {
+                guard let data = item.data(forType: type), bytes + data.count <= maxBytes else { continue }
+                bytes += data.count
+                contents[type] = data
+                if firstType == nil { firstType = type }
+            }
+            if !contents.isEmpty { items.append(contents) }
+        }
+    }
+
+    var byteCount: Int { items.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } } }
+
+    func values(of type: NSPasteboard.PasteboardType) -> [Data] { items.compactMap { $0[type] } }
+
+    mutating func remove(_ types: [NSPasteboard.PasteboardType]) {
+        for i in items.indices { types.forEach { items[i][$0] = nil } }
+    }
+
+    /// TIFF は圧縮されておらず大きいので、同じ絵の PNG で持つ
+    mutating func replaceTIFF(with png: Data) {
+        guard let i = items.firstIndex(where: { $0[.tiff] != nil }) else { return }
+        items[i][.tiff] = nil
+        if items[i][.png] == nil { items[i][.png] = png }
+    }
+
+    var pasteboardItems: [NSPasteboardItem] {
+        items.map { contents in
+            let item = NSPasteboardItem()
+            contents.forEach { item.setData($0.value, forType: $0.key) }
+            return item
         }
     }
 
@@ -518,11 +568,7 @@ struct ClipboardContents {
     func restore(to pasteboard: NSPasteboard, ifUnchangedSince changeCount: Int) {
         guard pasteboard.changeCount == changeCount else { return }
         pasteboard.clearContents()
-        pasteboard.writeObjects(items.map { contents in
-            let item = NSPasteboardItem()
-            contents.forEach { item.setData($0.value, forType: $0.key) }
-            return item
-        })
+        pasteboard.writeObjects(pasteboardItems)
     }
 }
 
@@ -589,6 +635,7 @@ extension ActionKind {
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
         case .folder, .commonWheel: return nil
+        case .clipboardHistory: return PasteLatestAction()
         case .openFile(let path): return OpenFileAction(path: path)
         case .runShortcut(let id, _): return RunShortcutAction(id: id)
         case .chromeProfile(let directory, let name, let menuTitles):
@@ -635,7 +682,7 @@ final class WheelModel {
     private(set) var selectedChildIndex: Int?
     /// 未選択の範囲より外にある指の位置。角度は上を 0 とする時計回り
     private(set) var pointer: Pointer?
-    /// フォルダの項目から外へ押し出すと、中のファイルを選ぶダイヤルになる
+    /// フォルダや履歴の項目から外へ押し出すと、中身を選ぶダイヤルになる
     private(set) var dial: Dial?
     private(set) var appearance = Appearance()
     private(set) var dialScrollSpeed = 1.0
@@ -720,11 +767,20 @@ final class WheelModel {
             }
         }
 
-        if isOutside, let selectedIndex, case .openFile(let path) = slots[selectedIndex].action, Dial.isBrowsable(path) {
-            let dial = Dial(angle: angle, at: time)
-            dial.load(folder: path, sortsByName: slots[selectedIndex].sortsByName)
-            self.dial = dial
-            return
+        if isOutside, let selectedIndex {
+            switch slots[selectedIndex].action {
+            case .openFile(let path) where Dial.isBrowsable(path):
+                let dial = Dial(angle: angle, at: time)
+                dial.load(folder: path, sortsByName: slots[selectedIndex].sortsByName)
+                self.dial = dial
+                return
+            case .clipboardHistory:
+                let dial = Dial(angle: angle, at: time)
+                dial.show(ClipboardHistory.shared.dialItems, emptyMessage: ClipboardHistory.shared.emptyMessage)
+                self.dial = dial
+                return
+            default: break
+            }
         }
 
         guard isOutside, let selectedIndex, !openChildren.isEmpty else {
