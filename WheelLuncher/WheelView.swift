@@ -380,13 +380,10 @@ private struct ThinFilm<S: Shape>: View {
                 layer.fill(path, with: colors)
                 layer.blendMode = .destinationIn
                 layer.fill(Path(rect), with: .radialGradient(Gradient(stops: [
-                    // 縁は盛り上がって動くので、膜の端が線に見えないように消しておく
-                    .init(color: .clear, location: 0),
-                    .init(color: .black.opacity(0.07), location: 0.08),
+                    .init(color: .black.opacity(0.07), location: 0.1),
                     .init(color: .black.opacity(0.015), location: 0.3),
                     .init(color: .black.opacity(0.015), location: 0.65),
-                    .init(color: .black.opacity(0.08), location: 0.92),
-                    .init(color: .clear, location: 1),
+                    .init(color: .black.opacity(0.08), location: 0.9),
                 ]), center: center, startRadius: inner, endRadius: outer))
             }
         }
@@ -452,7 +449,6 @@ private enum Caustics {
 /// ガラスの中でゆらぐ光と、選択が移ったときの波紋。光は指の近くほど明るい
 private struct WaterLight: View {
     let model: WheelModel
-    let folderIndices: [Int]
     let isStill: Bool
 
     @State private var tile: CGImage?
@@ -471,7 +467,6 @@ private struct WaterLight: View {
             }
         }
         .frame(width: WheelGeometry.panelSize, height: WheelGeometry.panelSize)
-        .mask { area }
         .allowsHitTesting(false)
         .task {
             tile = await Caustics.tile.value
@@ -497,23 +492,6 @@ private struct WaterLight: View {
         return CGSize(width: sin(angle) * radius, height: -cos(angle) * radius)
     }
 
-    /// 縁は動くので、光の端が線に見えないように手前で消す
-    private var area: some View {
-        ZStack {
-            Circle().fill(RadialGradient(stops: [
-                .init(color: .clear, location: 0.38), .init(color: .black, location: 0.48),
-                .init(color: .black, location: 0.88), .init(color: .clear, location: 0.98),
-            ], center: .center, startRadius: 0, endRadius: WheelGeometry.innerRingRadius))
-            .frame(width: WheelGeometry.innerRingRadius * 2, height: WheelGeometry.innerRingRadius * 2)
-            ForEach(folderIndices, id: \.self) { i in
-                let isOpen = model.selectedIndex == i
-                FolderFan(part: .fan, angle: model.slotAngle(i), count: model.slots[i].children?.count ?? 0,
-                          wheelProgress: 1, progress: 1)
-                    .opacity(isOpen ? 1 : 0)
-                    .animation(isOpen ? .easeOut(duration: 0.08).delay(0.06) : .easeOut(duration: 0.04), value: isOpen)
-            }
-        }
-    }
 }
 
 private struct LightSpot: View {
@@ -559,7 +537,7 @@ struct WheelView: View {
 
     static let closeDuration = 0.14
 
-    private enum Layer { case glass, rim, pool }
+    private enum Layer { case glass, rim, pool, outline }
 
     @State private var filmPhase = 0.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -590,11 +568,6 @@ struct WheelView: View {
                 .animation(motion(.spring(duration: 0.2, bounce: 0.3)), value: filmPhase)
             }
             .animation(presentation, value: model.isPresented)
-            if model.appearance.waterLight || model.appearance.ripple, model.isPresented {
-                WaterLight(model: model, folderIndices: folderIndices, isStill: reduceMotion)
-                    .transition(.opacity.animation(.easeOut(duration: 0.1)))
-            }
-            film
             labels
             if let slot = model.selectedSlot, model.isPresented { center(slot) }
         }
@@ -673,8 +646,18 @@ struct WheelView: View {
             GlassEffectContainer(spacing: 14) {
                 ZStack { liquid(.glass, ring: ring) }
             }
-            ZStack { liquid(.pool, ring: ring) }
-                .opacity(min(max(ring.progress, 0), 1) * (model.appearance.waterLight ? 0.6 : 1))
+            // 光や色が枠と一緒に広がるように、同じ形で切り抜く
+            ZStack {
+                ZStack { liquid(.pool, ring: ring) }
+                    .opacity(min(max(ring.progress, 0), 1) * (model.appearance.waterLight ? 0.6 : 1))
+                if model.appearance.waterLight || model.appearance.ripple, model.isPresented {
+                    WaterLight(model: model, isStill: reduceMotion)
+                        .transition(.opacity.animation(.easeOut(duration: 0.1)))
+                }
+                film
+            }
+            .frame(width: WheelGeometry.panelSize, height: WheelGeometry.panelSize)
+            .mask { ZStack { liquid(.outline, ring: ring) } }
             ZStack { liquid(.rim, ring: ring) }
         }
     }
@@ -693,6 +676,8 @@ struct WheelView: View {
                 rim(ring.bulged(bulge)).opacity(min(max(wheelProgress, 0), 1))
             case .pool:
                 pool(at: bulge, radius: ringLabelRadius, size: 55)
+            case .outline:
+                ring.bulged(bulge)
             }
         }
         ForEach(folderIndices, id: \.self) { i in
@@ -716,6 +701,8 @@ struct WheelView: View {
                     pool(at: bulge, radius: fanLabelRadius, size: 46)
                         .opacity(isOpen ? 1 : 0)
                         .animation(.easeOut(duration: 0.04), value: isOpen)
+                case .outline:
+                    shape.animation(fanAnimation, value: isOpen)
                 }
             }
             if layer == .glass {
@@ -734,6 +721,8 @@ struct WheelView: View {
     /// 膨らんだ所に溜まる色。輪郭が出ないように、縁の手前で消える大きさにする
     private func pool(at bulge: Bulge, radius: Double, size: Double) -> some View {
         let angle = (bulge.start + bulge.end) / 2
+        let radius = radius + (bulge.outward - bulge.inward) / 2
+        let size = size + (bulge.outward + bulge.inward) / 2
         return Circle()
             .fill(RadialGradient(colors: [accent.opacity(0.75), accent.opacity(0.45), .clear],
                                  center: .center, startRadius: 0, endRadius: size))
@@ -742,21 +731,26 @@ struct WheelView: View {
             .offset(x: sin(angle) * radius, y: -cos(angle) * radius)
     }
 
+    /// 盛り上がった先まで膜が足りるように、広めに描いておく
+    private let filmMargin = 24.0
+
     private var film: some View {
         ZStack {
-            ThinFilm(shape: WheelRing(progress: 1), inner: WheelGeometry.holeRadius, outer: WheelGeometry.innerRingRadius)
+            // 扇の膜と二重に重ならないように、扇の手前で切る
+            ThinFilm(shape: Circle().inset(by: WheelGeometry.panelSize / 2 - WheelGeometry.outerRingInnerRadius - 2),
+                     inner: WheelGeometry.holeRadius - filmMargin, outer: WheelGeometry.innerRingRadius + filmMargin)
                 .rotationEffect(.radians(filmPhase))
                 .animation(motion(.easeOut(duration: 0.12)), value: filmPhase)
-                .scaleEffect(model.isPresented ? 1 : 0.15)
                 .opacity(model.isPresented ? 1 : 0)
                 .animation(model.isClosing ? .easeOut(duration: 0.04) : presentation, value: model.isPresented)
             ForEach(folderIndices, id: \.self) { i in
                 let isOpen = model.selectedIndex == i && model.isPresented
                 let count = model.slots[i].children?.count ?? 0
-                ThinFilm(shape: FolderFan(part: .fan, angle: model.slotAngle(i), count: count,
-                                          wheelProgress: 1, progress: 1),
-                         inner: WheelGeometry.outerRingInnerRadius, outer: WheelGeometry.outerRingRadius)
-                    // 扇が開き切る前は形が合わないので、遅らせて出し、閉じるときは先に消す
+                let halfWidth = WheelGeometry.childStep(count: count) * Double(count) / 2 + 0.1
+                ThinFilm(shape: RingSector(start: model.slotAngle(i) - halfWidth, end: model.slotAngle(i) + halfWidth,
+                                           inner: WheelGeometry.outerRingInnerRadius - 4,
+                                           outer: WheelGeometry.outerRingRadius + filmMargin),
+                         inner: WheelGeometry.outerRingInnerRadius - 4, outer: WheelGeometry.outerRingRadius + filmMargin)
                     .opacity(isOpen ? 1 : 0)
                     .animation(isOpen ? .easeOut(duration: 0.08).delay(0.06) : .easeOut(duration: 0.04), value: isOpen)
             }
