@@ -194,6 +194,24 @@ private struct BulgeFollower<Content: View>: View {
 }
 
 /// アプリ起動ならそのアプリのアイコン、フォルダなら中のアプリの縮小表示、それ以外は SF Symbols を出す
+nonisolated struct TileColor {
+    let color: Color
+    let isLight: Bool
+
+    init?(hex: String) {
+        guard hex.hasPrefix("#"), hex.count == 7, let value = Int(hex.dropFirst(), radix: 16) else { return nil }
+        let (red, green, blue) = (Double(value >> 16 & 255) / 255, Double(value >> 8 & 255) / 255, Double(value & 255) / 255)
+        color = Color(red: red, green: green, blue: blue)
+        isLight = 0.299 * red + 0.587 * green + 0.114 * blue > 0.72
+    }
+
+    static func hex(_ color: Color) -> String? {
+        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        let parts = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent].map { Int((min(max($0, 0), 1) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", parts[0], parts[1], parts[2])
+    }
+}
+
 struct SlotIcon: View {
     let slot: Slot
     let appIconSize: CGFloat
@@ -207,11 +225,24 @@ struct SlotIcon: View {
                 ForEach(childIcons.indices, id: \.self) { image(childIcons[$0], size: appIconSize * 0.4) }
             }
             .frame(width: appIconSize, height: appIconSize)
-            .background(.primary.opacity(0.15), in: .rect(cornerRadius: appIconSize * 0.25))
+            .background(tile?.color ?? .primary.opacity(0.15), in: .rect(cornerRadius: appIconSize * 0.25))
+        } else if let tile {
+            Image(systemName: slot.symbol)
+                .resizable()
+                .scaledToFit()
+                .fontWeight(.medium)
+                .foregroundStyle(tile.isLight ? .black : .white)
+                .padding(appIconSize * 0.2)
+                .frame(width: appIconSize * 0.86, height: appIconSize * 0.86)
+                .background(tile.color.gradient, in: .rect(cornerRadius: appIconSize * 0.2))
+                // アプリのアイコンは画像の周りに余白があるので、見た目の大きさを揃える
+                .frame(width: appIconSize, height: appIconSize)
         } else {
             Image(systemName: slot.symbol)
         }
     }
+
+    private var tile: TileColor? { slot.color.flatMap(TileColor.init) }
 
     private func image(_ icon: NSImage, size: CGFloat) -> some View {
         Image(nsImage: icon)

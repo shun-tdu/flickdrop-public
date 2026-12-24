@@ -605,6 +605,10 @@ private struct SlotEditor: View {
                         get: { slot.symbol },
                         set: { symbol in model.updateSlot(slot.id) { $0.symbol = symbol } }
                     ))
+                    ColorField(color: Binding(
+                        get: { slot.color },
+                        set: { color in model.updateSlot(slot.id) { $0.color = color } }
+                    ))
                 }
             }
             Section {
@@ -886,6 +890,51 @@ private struct MenuPathField: View {
         Text("前面アプリのメニューに表示されている名前と、完全に同じ文字で入力してください。")
             .font(.caption)
             .foregroundStyle(.secondary)
+    }
+}
+
+private struct ColorField: View {
+    @Binding var color: String?
+
+    private static let palette = [
+        ("赤", "#D9534A"), ("オレンジ", "#E08A3C"), ("黄", "#C9A227"), ("緑", "#4F9D5D"), ("ミント", "#3FA796"),
+        ("青", "#3F83D1"), ("藍", "#5560C4"), ("紫", "#8E5BC0"), ("ピンク", "#D05C93"), ("グレー", "#7A7F87"),
+    ]
+
+    var body: some View {
+        LabeledContent("色") {
+            HStack(spacing: 6) {
+                swatch("なし", hex: nil)
+                ForEach(Self.palette, id: \.1) { swatch($0.0, hex: $0.1) }
+                ColorPicker("ほかの色", selection: Binding(
+                    get: { color.flatMap(TileColor.init)?.color ?? .gray },
+                    set: { color = TileColor.hex($0) }
+                ), supportsOpacity: false)
+                .labelsHidden()
+                .help("ほかの色")
+            }
+        }
+    }
+
+    private func swatch(_ name: String, hex: String?) -> some View {
+        Button { color = hex } label: {
+            ZStack {
+                if let tile = hex.flatMap(TileColor.init) {
+                    Circle().fill(tile.color)
+                } else {
+                    Circle().strokeBorder(.secondary)
+                    Image(systemName: "line.diagonal").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 16, height: 16)
+            .padding(3)
+            .overlay { if color == hex { Circle().strokeBorder(.primary, lineWidth: 1.5) } }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(name)
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(color == hex ? .isSelected : [])
     }
 }
 

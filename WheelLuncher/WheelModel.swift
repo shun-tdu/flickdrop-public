@@ -23,6 +23,8 @@ struct Slot: Codable, Identifiable{
     var id = UUID()
     var label: String
     var symbol: String
+    /// "#RRGGBB"。nil なら記号だけを出す
+    var color: String?
     var action: ActionKind
     
     init(label: String, symbol: String, action: ActionKind){
@@ -36,6 +38,7 @@ struct Slot: Codable, Identifiable{
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         label = try c.decode(String.self, forKey: .label)
         symbol = try c.decode(String.self, forKey: .symbol)
+        color = try c.decodeIfPresent(String.self, forKey: .color)
         action = try c.decode(ActionKind.self, forKey: .action)
     }
 }
@@ -54,6 +57,7 @@ extension Slot {
 
     func duplicated() -> Slot {
         var copy = Slot(label: label, symbol: symbol, action: action)
+        copy.color = color
         copy.children = children?.map { $0.duplicated() }
         return copy
     }
