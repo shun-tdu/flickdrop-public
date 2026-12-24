@@ -111,10 +111,29 @@ struct HotKey: Codable, Equatable {
     static let `default` = HotKey(keyCode: 49, modifiers: CGEventFlags.maskAlternate.rawValue)
 }
 
+/// 好みで切り替えられる見た目
+struct Appearance: Codable, Equatable {
+    var waterLight = true
+    var ripple = true
+    var jelly = true
+    var iconsFollowFinger = false
+}
+
+extension Appearance {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        waterLight = try c.decodeIfPresent(Bool.self, forKey: .waterLight) ?? waterLight
+        ripple = try c.decodeIfPresent(Bool.self, forKey: .ripple) ?? ripple
+        jelly = try c.decodeIfPresent(Bool.self, forKey: .jelly) ?? jelly
+        iconsFollowFinger = try c.decodeIfPresent(Bool.self, forKey: .iconsFollowFinger) ?? iconsFollowFinger
+    }
+}
+
 struct WheelConfig: Codable {
     var profiles: [Profile]
     var hotKey: HotKey = .default
     var opensWithTrackpad = true
+    var appearance = Appearance()
 
     static let `default` = WheelConfig(profiles: [
         Profile(appBundleID: nil, slots: [
@@ -136,6 +155,7 @@ extension WheelConfig {
         profiles = try c.decode([Profile].self, forKey: .profiles)
         hotKey = try c.decodeIfPresent(HotKey.self, forKey: .hotKey) ?? .default
         opensWithTrackpad = try c.decodeIfPresent(Bool.self, forKey: .opensWithTrackpad) ?? true
+        appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? Appearance()
         if profiles.isEmpty {
             throw DecodingError.dataCorruptedError(forKey: .profiles, in: c, debugDescription: "profiles が空です")
         }
@@ -602,6 +622,7 @@ final class WheelModel {
     private(set) var selectedChildIndex: Int?
     /// 未選択の範囲より外にある指の位置。角度は上を 0 とする時計回り
     private(set) var pointer: Pointer?
+    private(set) var appearance = Appearance()
     private(set) var slots: [Slot] = WheelConfig.default.profiles[0].slots
 
     let store: SettingsStore
@@ -623,6 +644,7 @@ final class WheelModel {
     /// ホイールを開く直前に呼ぶ。設定を読み直し、前面アプリ用プロファイルがあれば切り替える。
     func prepare(frontmostBundleID: String?) {
         let config = store.load()
+        appearance = config.appearance
         let profile = config.profiles.first { $0.appBundleID == frontmostBundleID }
             ?? config.profiles.first { $0.appBundleID == nil }
             ?? config.profiles[0]

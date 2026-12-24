@@ -28,21 +28,6 @@ struct Wobble {
     }
 }
 
-/// つながったしずく。first から step ごとの位置で丸くふくらみ、間がくびれる
-struct Beads {
-    var first: Double
-    var step: Double
-    var count: Int
-    var depth: Double
-
-    func waist(at angle: Double) -> Double {
-        let middle = first + step * Double(count - 1) / 2
-        let position = remainder(angle - middle, 2 * .pi) / step + Double(count - 1) / 2
-        guard position > 0, position < Double(count - 1) else { return 0 }
-        return depth * pow(sin(.pi * position), 2)
-    }
-}
-
 /// 角の丸い扇形。角度は上を 0 とする時計回りのラジアンで、幅が 1 周以上なら輪になる
 struct RingSector: Shape {
     var start: Double
@@ -51,9 +36,17 @@ struct RingSector: Shape {
     var outer: Double
     var bulge = Bulge()
     var wobble = Wobble()
-    var beads: Beads?
+    /// 輪全体がたわむ向きと大きさ
+    var lean = CGSize.zero
     var offset = CGSize.zero
     var cornerRadius = 22.0
+
+    private func leanShift(at angle: Double) -> Double {
+        let size = hypot(lean.width, lean.height)
+        guard size > 0.01 else { return 0 }
+        let difference = angle - atan2(lean.width, -lean.height)
+        return size * (cos(difference) + 0.45 * cos(2 * difference))
+    }
 
     func path(in rect: CGRect) -> Path {
         let origin = CGPoint(x: rect.midX + offset.width, y: rect.midY + offset.height)
@@ -68,7 +61,7 @@ struct RingSector: Shape {
             let angle = atan2(x, -y)
             let shift = depth * (depth > 0 ? bulge.outward : bulge.inward) * bulge.weight(at: angle)
                 + abs(depth) * wobble.shift(at: angle, isOuter: depth > 0)
-                - depth * (beads?.waist(at: angle) ?? 0)
+                + abs(depth) * leanShift(at: angle)
             let scale = max(radius + shift, 0) / radius
             return CGPoint(x: origin.x + x * scale, y: origin.y + y * scale)
         }
@@ -117,9 +110,17 @@ struct RingSector: Shape {
 private struct WheelRing: Shape {
     let progress: Double
     var phase = 0.0
+    var amplitude = 2.4
+    var lean = CGSize.zero
     var bulge = Bulge()
     /// 閉じるときに縮む先。開くときは nil
     var sink: CGSize?
+
+    func bulged(_ bulge: Bulge) -> WheelRing {
+        var ring = self
+        ring.bulge = bulge
+        return ring
+    }
 
     func path(in rect: CGRect) -> Path {
         let shown = min(max(progress, 0), 1)
@@ -131,7 +132,8 @@ private struct WheelRing: Shape {
                           inner: max(WheelGeometry.holeRadius * (progress * 1.4 - 0.4), 0.1),
                           outer: droplet + (WheelGeometry.innerRingRadius - droplet) * max(progress, 0),
                           bulge: bulge,
-                          wobble: Wobble(amplitude: 2.4 * shown + 14 * shown * (1 - shown), phase: phase + 3 * (1 - shown)),
+                          wobble: Wobble(amplitude: amplitude * shown + 14 * shown * (1 - shown), phase: phase + 3 * (1 - shown)),
+                          lean: lean * shown,
                           offset: (sink ?? .zero) * (1 - shown)).path(in: rect)
     }
 }
@@ -168,8 +170,7 @@ private struct FolderFan: Shape {
         let step = WheelGeometry.childStep(count: count)
         let halfThickness = (WheelGeometry.outerRingRadius - WheelGeometry.outerRingInnerRadius) / 2
         let radius = (WheelGeometry.outerRingRadius + WheelGeometry.outerRingInnerRadius) / 2
-        let width = step * Double(count - 1) + 2 * halfThickness / radius
-        let waist = 15.0
+        let width = step * Double(count)
 
         // 閉じるときは輪へ戻さず、その場で縮む先へ集まる
         if let sink {
@@ -178,13 +179,11 @@ private struct FolderFan: Shape {
             let turn = target > 1 ? remainder(atan2(sink.width, -sink.height) - angle, 2 * .pi) : 0
             let half = mix(0.1, halfThickness, remaining)
             let middle = mix(max(target, 1), radius, remaining)
-            let spread = step * Double(count - 1) * remaining
+            let spread = max(width * remaining, 2 * half / middle)
             let center = mix(angle + turn, angle, remaining)
-            return RingSector(start: center - spread / 2 - half / middle, end: center + spread / 2 + half / middle,
+            return RingSector(start: center - spread / 2, end: center + spread / 2,
                               inner: max(middle - half, 0.1), outer: middle + half,
-                              beads: Beads(first: center - spread / 2, step: max(step * remaining, 0.01), count: count,
-                                           depth: waist * remaining * remaining),
-                              cornerRadius: half).path(in: rect)
+                              cornerRadius: mix(half, 22, remaining)).path(in: rect)
         }
         let hiddenInner = 110 * scale
         let hiddenOuter = 150 * scale
@@ -201,14 +200,11 @@ private struct FolderFan: Shape {
             let isTorn = progress >= 0.96
             currentWidth = mix(0.3, 0.02, min(eased(from: 0.3, to: 0.96), 1))
             inner = hiddenInner
-            outer = isTorn ? hiddenOuter : mix(hiddenOuter, WheelGeometry.outerRingInnerRadius + 12 + waist, min(eased(from: 0, to: 0.5), 1))
+            outer = isTorn ? hiddenOuter : mix(hiddenOuter, WheelGeometry.outerRingInnerRadius + 12, min(eased(from: 0, to: 0.5), 1))
         }
         return RingSector(start: angle - currentWidth / 2, end: angle + currentWidth / 2,
                           inner: inner, outer: outer,
-                          bulge: part == .fan ? bulge : Bulge(),
-                          beads: part == .fan ? Beads(first: angle - step * Double(count - 1) / 2, step: step, count: count,
-                                                      depth: waist * min(eased(from: 0.45, to: 1), 1)) : nil,
-                          cornerRadius: part == .fan ? halfThickness : 22).path(in: rect)
+                          bulge: part == .fan ? bulge : Bulge()).path(in: rect)
     }
 }
 
@@ -427,6 +423,137 @@ private struct Floating: ViewModifier {
     }
 }
 
+/// 水底に映る光の網。継ぎ目なく並べられる1枚を作り、2枚を重ねて動かす
+private enum Caustics {
+    static let tile = Task.detached(priority: .utility) { render(size: 256) }
+
+    nonisolated private static func render(size: Int) -> CGImage? {
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let px = Double(x) / Double(size) * 2 * .pi - 250, py = Double(y) / Double(size) * 2 * .pi - 250
+                var ix = px, iy = py, sum = 1.0
+                for n in 1...5 {
+                    let t = 4.7 * (1 - 3.5 / Double(n))
+                    (ix, iy) = (px + cos(t - ix) + sin(t + iy), py + sin(t - iy) + cos(t + ix))
+                    sum += 1 / hypot(px / (sin(ix + t) / 0.005), py / (cos(iy + t) / 0.005))
+                }
+                let light = min(pow(abs(1.17 - pow(sum / 5, 1.4)), 3.5), 1)
+                let value = UInt8(light * 255)
+                for channel in 0..<4 { pixels[(y * size + x) * 4 + channel] = value }
+            }
+        }
+        return CGContext(data: &pixels, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                         space: CGColorSpaceCreateDeviceRGB(),
+                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
+    }
+}
+
+/// ガラスの中でゆらぐ光と、選択が移ったときの波紋。光は指の近くほど明るい
+private struct WaterLight: View {
+    let model: WheelModel
+    let folderIndices: [Int]
+    let isStill: Bool
+
+    @State private var tile: CGImage?
+    @State private var isDrifting = false
+
+    var body: some View {
+        ZStack {
+            if model.appearance.waterLight, let tile {
+                net(tile, turn: isDrifting ? 2 * .pi : 0, duration: 100)
+                    .mask { net(tile, turn: isDrifting ? 1 - 2 * .pi : 1, duration: 140) }
+                    .mask { LightSpot(model: model) }
+            }
+            if model.appearance.ripple, !isStill, let index = model.selectedIndex {
+                Ripple().id(model.selectedSlot?.id)
+                    .offset(ripplePosition(index))
+            }
+        }
+        .frame(width: WheelGeometry.panelSize, height: WheelGeometry.panelSize)
+        .mask { area }
+        .allowsHitTesting(false)
+        .task {
+            tile = await Caustics.tile.value
+            isDrifting = !isStill
+        }
+    }
+
+    private func net(_ tile: CGImage, turn: Double, duration: Double) -> some View {
+        Rectangle()
+            .fill(ImagePaint(image: Image(decorative: tile, scale: 2.4)))
+            .frame(width: 800, height: 800)
+            .rotationEffect(.radians(turn))
+            .animation(isDrifting ? .linear(duration: duration).repeatForever(autoreverses: false) : nil, value: isDrifting)
+    }
+
+    private func ripplePosition(_ index: Int) -> CGSize {
+        var angle = model.slotAngle(index)
+        var radius = 109.0
+        if let child = model.selectedChildIndex {
+            angle = WheelGeometry.childAngle(index: child, count: model.openChildren.count, folderAngle: angle)
+            radius = (WheelGeometry.outerRingInnerRadius + WheelGeometry.outerRingRadius) / 2
+        }
+        return CGSize(width: sin(angle) * radius, height: -cos(angle) * radius)
+    }
+
+    /// 縁は動くので、光の端が線に見えないように手前で消す
+    private var area: some View {
+        ZStack {
+            Circle().fill(RadialGradient(stops: [
+                .init(color: .clear, location: 0.38), .init(color: .black, location: 0.48),
+                .init(color: .black, location: 0.88), .init(color: .clear, location: 0.98),
+            ], center: .center, startRadius: 0, endRadius: WheelGeometry.innerRingRadius))
+            .frame(width: WheelGeometry.innerRingRadius * 2, height: WheelGeometry.innerRingRadius * 2)
+            ForEach(folderIndices, id: \.self) { i in
+                let isOpen = model.selectedIndex == i
+                FolderFan(part: .fan, angle: model.slotAngle(i), count: model.slots[i].children?.count ?? 0,
+                          wheelProgress: 1, progress: 1)
+                    .opacity(isOpen ? 1 : 0)
+                    .animation(isOpen ? .easeOut(duration: 0.08).delay(0.06) : .easeOut(duration: 0.04), value: isOpen)
+            }
+        }
+    }
+}
+
+private struct LightSpot: View {
+    let model: WheelModel
+
+    var body: some View {
+        let position = position
+        ZStack {
+            Color.black.opacity(0.16)
+            Circle()
+                .fill(RadialGradient(colors: [.black.opacity(0.4), .clear], center: .center, startRadius: 0, endRadius: 100))
+                .frame(width: 200, height: 200)
+                .opacity(position == nil ? 0 : 1)
+                .offset(position ?? .zero)
+                .animation(.easeOut(duration: 0.25), value: position)
+        }
+    }
+
+    private var position: CGSize? {
+        model.pointer.map {
+            let distance = min($0.distance, WheelGeometry.outerRingRadius)
+            return CGSize(width: sin($0.angle) * distance, height: -cos($0.angle) * distance)
+        }
+    }
+}
+
+private struct Ripple: View {
+    @State private var isSpread = false
+
+    var body: some View {
+        Circle()
+            .stroke(.white.opacity(0.16), lineWidth: 7)
+            .blur(radius: 4)
+            .frame(width: 150, height: 150)
+            .scaleEffect(isSpread ? 1 : 0.2)
+            .opacity(isSpread ? 0 : 1)
+            .onAppear { withAnimation(.easeOut(duration: 0.6)) { isSpread = true } }
+    }
+}
+
 struct WheelView: View {
     var model: WheelModel
 
@@ -448,18 +575,25 @@ struct WheelView: View {
     var body: some View {
         ZStack {
             AnimatedValue(value: model.isPresented ? 1 : 0) { wheelProgress in
-                // 輪と扇は同じコンテナに入れ、近づくと溶け合い、離れるとちぎれるようにする
                 AnimatedValue(value: filmPhase) { phase in
-                    GlassEffectContainer(spacing: 14) {
-                        ZStack { liquid(.glass, wheelProgress: wheelProgress, phase: phase) }
+                    let lean = leanTarget
+                    AnimatedValue(value: lean.width) { x in
+                        AnimatedValue(value: lean.height) { y in
+                            layers(ring: WheelRing(progress: wheelProgress, phase: phase,
+                                                   amplitude: amplitude,
+                                                   lean: CGSize(width: x, height: y), sink: sink))
+                        }
+                        .animation(jelly, value: lean.height)
                     }
-                    ZStack { liquid(.pool, wheelProgress: wheelProgress, phase: phase) }
-                        .opacity(min(max(wheelProgress, 0), 1))
-                    ZStack { liquid(.rim, wheelProgress: wheelProgress, phase: phase) }
+                    .animation(jelly, value: lean.width)
                 }
                 .animation(motion(.spring(duration: 0.2, bounce: 0.3)), value: filmPhase)
             }
             .animation(presentation, value: model.isPresented)
+            if model.appearance.waterLight || model.appearance.ripple, model.isPresented {
+                WaterLight(model: model, folderIndices: folderIndices, isStill: reduceMotion)
+                    .transition(.opacity.animation(.easeOut(duration: 0.1)))
+            }
             film
             labels
             if let slot = model.selectedSlot, model.isPresented { center(slot) }
@@ -519,16 +653,44 @@ struct WheelView: View {
 
     // MARK: 液体
 
-    @ViewBuilder private func liquid(_ layer: Layer, wheelProgress: Double, phase: Double) -> some View {
+    private var jelly: Animation { motion(.spring(duration: 0.28, bounce: 0.55)) }
+
+    private var leanTarget: CGSize {
+        // 扇の側へたわむと、扇とくっついて離れない
+        guard model.appearance.jelly, let pointer = model.pointer, model.openChildren.isEmpty else { return .zero }
+        let size = 3 + 4 * pull
+        return CGSize(width: sin(pointer.angle) * size, height: -cos(pointer.angle) * size)
+    }
+
+    /// 光や揺れがあるときは、うるさくならないように輪郭を落ち着かせる
+    private var amplitude: Double {
+        model.appearance.waterLight || model.appearance.jelly ? 0.8 : 2.4
+    }
+
+    // 輪と扇は同じコンテナに入れ、近づくと溶け合い、離れるとちぎれるようにする
+    private func layers(ring: WheelRing) -> some View {
+        ZStack {
+            GlassEffectContainer(spacing: 14) {
+                ZStack { liquid(.glass, ring: ring) }
+            }
+            ZStack { liquid(.pool, ring: ring) }
+                .opacity(min(max(ring.progress, 0), 1) * (model.appearance.waterLight ? 0.6 : 1))
+            ZStack { liquid(.rim, ring: ring) }
+        }
+    }
+
+    @ViewBuilder private func liquid(_ layer: Layer, ring: WheelRing) -> some View {
+        let wheelProgress = ring.progress
+        let strength = model.appearance.waterLight ? 0.6 : 1.0
         // フォルダを開いている間は扇が膨らみの代わりになる。外へ膨らませると扇とくっついて離れない
         BulgeFollower(target: ringTarget,
                       halfWidth: min(1.6 * .pi / Double(model.slots.count), 0.6),
-                      inward: 8 - 4 * pull, outward: model.openChildren.isEmpty ? 8 + 8 * pull : 0, reduceMotion: reduceMotion) { bulge in
+                      inward: (8 - 4 * pull) * strength, outward: model.openChildren.isEmpty ? (8 + 8 * pull) * strength : 0, reduceMotion: reduceMotion) { bulge in
             switch layer {
             case .glass:
-                Color.clear.glassEffect(glass, in: WheelRing(progress: wheelProgress, phase: phase, bulge: bulge, sink: sink))
+                Color.clear.glassEffect(glass, in: ring.bulged(bulge))
             case .rim:
-                rim(WheelRing(progress: wheelProgress, phase: phase, bulge: bulge, sink: sink)).opacity(min(max(wheelProgress, 0), 1))
+                rim(ring.bulged(bulge)).opacity(min(max(wheelProgress, 0), 1))
             case .pool:
                 pool(at: bulge, radius: ringLabelRadius, size: 55)
             }
@@ -611,7 +773,7 @@ struct WheelView: View {
                       isDimmed: model.selectedIndex != nil && model.selectedIndex != i)
                     .modifier(Floating(model: model, angle: model.slotAngle(i), radius: ringLabelRadius,
                                        step: 2 * .pi / Double(model.slots.count), isSelected: model.selectedIndex == i,
-                                       isActive: model.selectedIndex != nil && model.selectedChildIndex == nil,
+                                       isActive: model.appearance.iconsFollowFinger && model.selectedIndex != nil && model.selectedChildIndex == nil,
                                        animation: motion(.spring(duration: 0.14, bounce: 0.25))))
             }
 
@@ -630,7 +792,7 @@ struct WheelView: View {
                                                                            folderAngle: model.slotAngle(i)),
                                            radius: fanLabelRadius, step: WheelGeometry.childStep(count: children.count),
                                            isSelected: model.selectedChildIndex == k,
-                                           isActive: isOpen && model.selectedChildIndex != nil,
+                                           isActive: model.appearance.iconsFollowFinger && isOpen && model.selectedChildIndex != nil,
                                            animation: motion(.spring(duration: 0.14, bounce: 0.25))))
                 }
                 .animation(fanAnimation, value: isOpen)

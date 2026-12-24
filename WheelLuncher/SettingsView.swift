@@ -206,6 +206,12 @@ final class SettingsModel {
         activateTrackpad()
     }
 
+    // MARK: 見た目
+
+    func setAppearance(_ element: WritableKeyPath<Appearance, Bool>, _ isOn: Bool) {
+        edit { $0.appearance[keyPath: element] = isOn }
+    }
+
     // MARK: プロファイル
 
     var appProfiles: [Profile] { config.profiles.filter { $0.appBundleID != nil } }
@@ -460,10 +466,24 @@ private struct GeneralTab: View {
                 Text("2回目に触れたまま滑らせて選び、指を離すと実行します。macOS のアクセシビリティ設定で「3本指のドラッグ」をオンにしておく必要があります。")
                     .foregroundStyle(.secondary)
             }
+            Section("ホイールの見た目") {
+                appearanceToggle("水面の光", "ガラスの中で淡い光がゆらぎます。", \.waterLight)
+                appearanceToggle("選択時の波紋", "選ぶ項目が変わると、そこから波紋が広がります。", \.ripple)
+                appearanceToggle("ゼリーの揺れ", "指の方向へ輪がたわみ、止めると揺れて戻ります。", \.jelly)
+                appearanceToggle("アイコンが指についてくる", "選んだアイコンが指の側へ寄り、隣は少しよけます。", \.iconsFollowFinger)
+            }
             PermissionSection()
             BackupSection(model: model)
         }
         .formStyle(.grouped)
+    }
+
+    private func appearanceToggle(_ title: String, _ detail: String, _ element: WritableKeyPath<Appearance, Bool>) -> some View {
+        Toggle(isOn: Binding(get: { model.config.appearance[keyPath: element] },
+                             set: { model.setAppearance(element, $0) })) {
+            Text(title)
+            Text(detail)
+        }
     }
 }
 
@@ -538,7 +558,7 @@ private struct BackupSection: View {
         } header: {
             Text("バックアップ")
         } footer: {
-            Text("読み込むと、今のホイールをすべて置き換えます（⌘Z で戻せます）。起動キーは変わりません。書き出したファイルには定型文もそのまま入るので、人に渡すときは注意してください。")
+            Text("読み込むと、今のホイールをすべて置き換えます（⌘Z で戻せます）。起動キーと見た目は変わりません。書き出したファイルには定型文もそのまま入るので、人に渡すときは注意してください。")
                 .foregroundStyle(.secondary)
         }
     }
