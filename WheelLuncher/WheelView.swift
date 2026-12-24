@@ -220,8 +220,13 @@ struct SlotIcon: View {
     }
 
     private func appIcon(_ slot: Slot) -> NSImage? {
-        guard case .launchApp(let bundleID) = slot.action,
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let bundleID: String
+        switch slot.action {
+        case .launchApp(let id): bundleID = id
+        case .chromeProfile: bundleID = ChromeProfileAction.bundleID
+        default: return nil
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
         return NSWorkspace.shared.icon(forFile: url.path)
     }
 }

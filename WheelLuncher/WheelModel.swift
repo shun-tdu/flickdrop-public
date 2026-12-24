@@ -15,6 +15,8 @@ enum ActionKind: Codable{
     case menuItem (path: [String])
     case pasteText(String)
     case folder(slots: [Slot])
+    /// url が空ならプロファイルのウインドウだけを開く
+    case chromeProfile(directory: String, name: String, url: String)
 }
 
 struct Slot: Codable, Identifiable{
@@ -177,6 +179,31 @@ struct LaunchAppAction: ActionExecuting {
     }
 }
 
+struct ChromeProfileAction: ActionExecuting {
+    static let bundleID = "com.google.Chrome"
+
+    let directory: String
+    let urlString: String
+
+    /// chrome://version のパスを丸ごと貼り付けた場合も、Chrome が受け付けるフォルダ名にする
+    var folderName: String {
+        (directory.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
+    }
+
+    func execute() {
+        guard !folderName.isEmpty,
+              let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        // 起動中の Chrome には引数が渡らないので、別プロセスとして起動し、本体へ引き継がせる
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--profile-directory=\(folderName)"]
+        if let url = URL(string: urlString), url.scheme != nil {
+            configuration.arguments.append(url.absoluteString)
+        }
+        NSWorkspace.shared.openApplication(at: app, configuration: configuration)
+    }
+}
+
 struct OpenURLAction: ActionExecuting {
     let urlString: String
     func execute() {
@@ -263,6 +290,8 @@ extension ActionKind {
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
         case .folder: return nil
+        case .chromeProfile(let directory, _, let url):
+            return ChromeProfileAction(directory: directory, urlString: url)
         }
     }
 }
