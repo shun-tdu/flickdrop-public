@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private let trackpad = TrackpadMonitor()
-    private enum Trigger { case hotKey, trackpad }
+    private enum Trigger: String { case hotKey, trackpad }
     private var activeTrigger: Trigger?
     private var pendingClose: DispatchWorkItem?
     private var dialTimer: Timer?
@@ -48,6 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         trackpad.onEnded = { [weak self] in self?.hideWheel(by: .trackpad, runsSelection: true) }
         settings.activateTrackpad()
         shortcuts.noteActivated(NSWorkspace.shared.frontmostApplication)
+        ActivityLog.shared.load()
+        ActivityLog.shared.noteApp(NSWorkspace.shared.frontmostApplication)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didActivateApp), name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
@@ -151,7 +153,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func didActivateApp(_ notification: Notification) {
-        shortcuts.noteActivated(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        shortcuts.noteActivated(app)
+        ActivityLog.shared.noteApp(app)
     }
 
     @objc private func didWake() {
@@ -166,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.ignoresMouseEvents = trigger != .trackpad
         center = NSEvent.mouseLocation
         // 設定を読み直し、前面アプリ用プロファイルがあれば切り替える
-        model.prepare(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        model.prepare(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier, trigger: trigger.rawValue)
 
         // 画面端ではホイールが画面内に収まるように中心をずらす。外側のリングの分はフォルダがあるときだけ空ける
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {

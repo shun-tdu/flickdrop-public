@@ -56,7 +56,7 @@ final class SettingsModel {
             if Self.encoded(loaded.profiles) != Self.encoded(config.profiles) { clearHistory() }
             config = loaded
             isUnreadable = false
-            updateClipboardRecording()
+            updateRecording()
         } catch {
             isUnreadable = true
         }
@@ -93,7 +93,7 @@ final class SettingsModel {
 
     private func save() {
         fixSelection()
-        updateClipboardRecording()
+        updateRecording()
         do {
             try store.save(config)
             saveError = nil
@@ -222,9 +222,14 @@ final class SettingsModel {
         config.profiles.contains { $0.slots.contains { if case .clipboardHistory = $0.action { true } else { false } } }
     }
 
-    /// 履歴を使う項目がないのに、コピーした内容を覚えておかない
-    private func updateClipboardRecording() {
+    func setRecordsActivity(_ isOn: Bool) {
+        edit { $0.recordsActivity = isOn }
+    }
+
+    /// クリップボードは、履歴を使う項目がないのに覚えておかない
+    private func updateRecording() {
         ClipboardHistory.shared.setRecording(config.recordsClipboard && usesClipboardHistory)
+        ActivityLog.shared.isRecording = config.recordsActivity
     }
 
     func setDialScrollSpeed(_ speed: Double) {
@@ -517,6 +522,7 @@ private struct GeneralTab: View {
                 Text("ホイールに「クリップボードの履歴」の項目がある間だけ、コピーしたものを30件まで記録します。ファイルやフォルダは場所だけを覚えるので、移動や削除をすると貼り付けられません。記録はディスクに保存せず、オフにするかアプリを終了すると消えます。パスワード管理アプリなどが「記録しないで」と伝えた内容は記録しませんが、その印がないパスワードは残ります。")
                     .foregroundStyle(.secondary)
             }
+            ActivitySection(model: model)
             Section("ホイールの見た目") {
                 appearanceToggle("水面の光", "ガラスの中で淡い光がゆらぎます。", \.waterLight)
                 appearanceToggle("選択時の波紋", "選ぶ項目が変わると、そこから波紋が広がります。", \.ripple)
@@ -610,6 +616,41 @@ private struct PermissionSection: View {
                 access = Self.currentAccess
                 try? await Task.sleep(for: .seconds(1))
             }
+        }
+    }
+}
+
+private struct ActivitySection: View {
+    let model: SettingsModel
+    @State private var isConfirming = false
+
+    var body: some View {
+        let log = ActivityLog.shared
+        Section {
+            Toggle("行動を記録", isOn: Binding(
+                get: { model.config.recordsActivity }, set: model.setRecordsActivity
+            ))
+            LabeledContent("\(log.count) 件の記録") {
+                HStack {
+                    Button("Finder で表示") { NSWorkspace.shared.activateFileViewerSelecting([log.fileURL]) }
+                    Button("消去…") { isConfirming = true }
+                }
+                .disabled(log.count == 0)
+            }
+            if let error = log.error {
+                Text("記録できませんでした: \(error)").font(.caption).foregroundStyle(.red)
+            }
+        } header: {
+            Text("行動ログ")
+        } footer: {
+            Text("「次の候補」を選ぶために、ホイールの操作とアプリの切り替えを、時刻と一緒にこの Mac の中だけに残します。コピーした内容、入力した文字、ファイル名、URL、ウインドウの題名は記録しません。")
+                .foregroundStyle(.secondary)
+        }
+        .alert("行動ログを消去しますか？", isPresented: $isConfirming) {
+            Button("消去", role: .destructive) { log.clear() }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("元には戻せません。「次の候補」も最初から覚え直します。")
         }
     }
 }
@@ -892,6 +933,7 @@ private enum ActionType: String, CaseIterable {
     case menuItem = "メニュー項目"
     case pasteText = "定型文を貼り付け"
     case clipboardHistory = "クリップボードの履歴"
+    case suggestions = "次の候補"
     case runShortcut = "ショートカット App を実行"
     case chromeProfile = "Chrome のプロファイルを開く"
     case folder = "フォルダ"
@@ -905,6 +947,7 @@ private enum ActionType: String, CaseIterable {
         case .menuItem: self = .menuItem
         case .pasteText: self = .pasteText
         case .clipboardHistory: self = .clipboardHistory
+        case .suggestions: self = .suggestions
         case .folder: self = .folder
         case .openFile: self = .openFile
         case .runShortcut: self = .runShortcut
@@ -921,6 +964,7 @@ private enum ActionType: String, CaseIterable {
         case .menuItem: .menuItem(path: [])
         case .pasteText: .pasteText("")
         case .clipboardHistory: .clipboardHistory
+        case .suggestions: .suggestions
         case .folder: .folder(slots: [])
         case .openFile: .openFile(path: "")
         case .runShortcut: .runShortcut(id: "", name: "")
@@ -939,7 +983,7 @@ private struct SlotEditor: View {
     private var availableTypes: [ActionType] {
         ActionType.allCases.filter {
             switch $0 {
-            case .folder, .clipboardHistory: !model.isChildSelected
+            case .folder, .clipboardHistory, .suggestions: !model.isChildSelected
             case .commonWheel: !model.isChildSelected && model.selectedProfile?.appBundleID != nil
             default: true
             }
@@ -994,6 +1038,13 @@ private struct SlotEditor: View {
                 if $0.label == "新しい項目" { $0.label = "共通" }
                 $0.symbol = "globe"
                 $0.action = .commonWheel
+            }
+        }
+        if type == .suggestions {
+            return model.updateSlot(slot.id, isTyping: false) {
+                if $0.label == "新しい項目" { $0.label = "候補" }
+                $0.symbol = "sparkles"
+                $0.action = .suggestions
             }
         }
         if type == .clipboardHistory {
@@ -1054,6 +1105,13 @@ private struct SlotEditor: View {
             Text("選ぶと、共通ホイールの項目が外側に開きます。共通ホイールを変えると、ここにも反映されます。フォルダは2段までなので、共通ホイールの中のフォルダは出ません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        case .suggestions:
+            Text("ホイールで輪の外まで押し出すと、これまでの使い方から選んだ候補が、理由と一緒に並びます。離すと開きます。輪の中で離したときは何もしません。候補になるのは、アプリ、ファイル、URL、Chrome のプロファイルです。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if !model.config.recordsActivity {
+                Text("行動の記録がオフなので、新しい使い方を覚えません。「一般」タブでオンにできます。").font(.caption).foregroundStyle(.orange)
+            }
         case .clipboardHistory:
             Text("ホイールで輪の外まで押し出すと、コピーした文字、画像、ファイルなどを新しい順に回して選べます。離すと貼り付けます。輪の中で離すと、一番新しいものを貼り付けます。")
                 .font(.caption)

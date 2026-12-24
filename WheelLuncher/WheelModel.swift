@@ -20,6 +20,8 @@ enum ActionKind: Codable{
     /// 開くときに、共通ホイールの項目を中身とするフォルダに置き換わる
     case commonWheel
     case clipboardHistory
+    /// 使い方の記録から選んだ候補を、ダイヤルに並べる
+    case suggestions
     /// menuTitles は Chrome の「プロファイル」メニューに出うる名前。手動で指定したときは nil
     case chromeProfile(directory: String, name: String, menuTitles: [String]?)
 }
@@ -75,7 +77,7 @@ extension Slot {
     /// 階層は2段までなので、外側に開くものはフォルダに入れられない
     var fitsInFolder: Bool {
         switch action {
-        case .folder, .commonWheel, .clipboardHistory: false
+        case .folder, .commonWheel, .clipboardHistory, .suggestions: false
         default: true
         }
     }
@@ -147,6 +149,7 @@ struct WheelConfig: Codable {
     /// ダイヤルを、マウスの1段で何件進めるか
     var dialScrollSpeed = 1.0
     var recordsClipboard = true
+    var recordsActivity = true
     var appearance = Appearance()
 
     static let `default` = WheelConfig(profiles: [
@@ -171,6 +174,7 @@ extension WheelConfig {
         opensWithTrackpad = try c.decodeIfPresent(Bool.self, forKey: .opensWithTrackpad) ?? true
         dialScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .dialScrollSpeed) ?? 1
         recordsClipboard = try c.decodeIfPresent(Bool.self, forKey: .recordsClipboard) ?? true
+        recordsActivity = try c.decodeIfPresent(Bool.self, forKey: .recordsActivity) ?? true
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? Appearance()
         if profiles.isEmpty {
             throw DecodingError.dataCorruptedError(forKey: .profiles, in: c, debugDescription: "profiles が空です")
@@ -625,7 +629,7 @@ private func findMenuItem(in element: AXUIElement, path: [String]) -> AXUIElemen
 
 // enum → ストラテジーへの変換はここ1箇所だけ（switch の網羅性チェックはここで効く）
 extension ActionKind {
-    /// フォルダ自体には実行するものがないので nil
+    /// フォルダや候補には、それ自体に実行するものがないので nil
     @MainActor var executor: ActionExecuting? {
         switch self {
         case .launchApp(let bundleID): return LaunchAppAction(bundleID: bundleID)
@@ -634,7 +638,7 @@ extension ActionKind {
             return KeystrokeAction(keyCode: keyCode, modifiers: CGEventFlags(rawValue: modifiers))
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
-        case .folder, .commonWheel: return nil
+        case .folder, .commonWheel, .suggestions: return nil
         case .clipboardHistory: return PasteLatestAction()
         case .openFile(let path): return OpenFileAction(path: path)
         case .runShortcut(let id, _): return RunShortcutAction(id: id)
@@ -690,6 +694,20 @@ final class WheelModel {
 
     let store: SettingsStore
 
+    /// 開いてから離すまでの、行動ログに残す材料
+    private struct Session {
+        let openedAt: TimeInterval
+        let front: String?
+        let trigger: String?
+        let isAppWheel: Bool
+        var changes = 0
+        var changedAt: TimeInterval?
+        var dialKind: String?
+        var candidates: [ActivityEvent.Candidate]?
+    }
+    @ObservationIgnored private var session: Session?
+    @ObservationIgnored private var suggestionSlots: [Slot] = []
+
     struct Pointer: Equatable {
         var angle: Double
         var distance: Double
@@ -706,7 +724,7 @@ final class WheelModel {
     }
 
     /// ホイールを開く直前に呼ぶ。設定を読み直し、前面アプリ用プロファイルがあれば切り替える。
-    func prepare(frontmostBundleID: String?) {
+    func prepare(frontmostBundleID: String?, trigger: String? = nil) {
         let config = store.load()
         appearance = config.appearance
         dialScrollSpeed = config.dialScrollSpeed
@@ -718,9 +736,12 @@ final class WheelModel {
         for i in slots.indices {
             if case .commonWheel = slots[i].action { slots[i].children = common.filter(\.fitsInFolder) }
         }
+        suggestionSlots = slots + common
         isClosing = false
         isPresented = false
         clearSelection()
+        session = Session(openedAt: ProcessInfo.processInfo.systemUptime, front: frontmostBundleID, trigger: trigger,
+                          isAppWheel: profile.appBundleID != nil)
     }
 
     var hasFolder: Bool { slots.contains { $0.children?.isEmpty == false } }
@@ -746,6 +767,13 @@ final class WheelModel {
 
     /// ホイール中心からの距離で選択を更新する（y は上向き）
     func select(dx: Double, dy: Double, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let previous = (selectedIndex, selectedChildIndex)
+        defer {
+            if previous != (selectedIndex, selectedChildIndex) {
+                session?.changes += 1
+                session?.changedAt = time
+            }
+        }
         let distance = hypot(dx, dy)
         let deadZone = selectedIndex == nil ? WheelGeometry.deadZoneExit : WheelGeometry.deadZoneEnter
         guard distance > deadZone, !slots.isEmpty else { return clearSelection() }
@@ -773,11 +801,21 @@ final class WheelModel {
                 let dial = Dial(angle: angle, at: time)
                 dial.load(folder: path, sortsByName: slots[selectedIndex].sortsByName)
                 self.dial = dial
+                session?.dialKind = "folder"
                 return
             case .clipboardHistory:
                 let dial = Dial(angle: angle, at: time)
                 dial.show(ClipboardHistory.shared.dialItems, emptyMessage: ClipboardHistory.shared.emptyMessage)
                 self.dial = dial
+                session?.dialKind = "clipboard"
+                return
+            case .suggestions:
+                let dial = Dial(angle: angle, at: time)
+                let (candidates, bySlot) = Suggestions.current(slots: suggestionSlots, front: session?.front)
+                dial.show(Suggestions.dialItems(candidates, slots: bySlot), emptyMessage: "まだ候補がありません")
+                self.dial = dial
+                session?.dialKind = "suggestions"
+                session?.candidates = candidates
                 return
             default: break
             }
@@ -796,8 +834,30 @@ final class WheelModel {
     }
 
     func runSelected(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        if let dial, dial.isIntentional(at: time), let item = dial.selected { return item.run() }
-        selectedSlot?.action.executor?.execute()
+        var ran: String?
+        if let dial, dial.isIntentional(at: time), let item = dial.selected {
+            item.run()
+            ran = session?.dialKind == "suggestions" ? item.id : selectedSlot?.logKey
+        } else if let slot = selectedSlot, let executor = slot.action.executor {
+            executor.execute()
+            ran = slot.logKey
+        }
+        record(ran: ran, at: time)
+    }
+
+    private func record(ran: String?, at time: TimeInterval) {
+        guard ActivityLog.shared.isRecording, let session else { return }
+        self.session = nil
+        let candidates = session.candidates ?? Suggestions.current(slots: suggestionSlots, front: session.front).candidates
+        ActivityLog.shared.add(ActivityEvent(time: .now, app: session.front, wheel: .init(
+            trigger: session.trigger, isAppWheel: session.isAppWheel, slotCount: slots.count,
+            slot: selectedIndex, slotKey: selectedIndex.map { slots[$0].logKey }, child: selectedChildIndex,
+            outcome: ran != nil ? .run : selectedIndex == nil ? .cancel : .nothing, ran: ran,
+            totalMs: Int((time - session.openedAt) * 1000),
+            lastChangeMs: session.changedAt.map { Int(($0 - session.openedAt) * 1000) }, changes: session.changes,
+            dial: session.dialKind, dialIndex: dial?.selected == nil ? nil : dial?.index, dialCount: dial?.items.count,
+            copied: Suggestions.copiedKind, candidates: candidates, showedCandidates: session.candidates != nil
+        )))
     }
 }
 
