@@ -18,15 +18,60 @@
 - macOS 27.3 以降
 - Xcode 27.3 以降（ビルドに使います）
 
-## インストール
+## ビルドとインストール
 
-配布用のアプリはまだないので、Xcode でビルドします。
+配布用のアプリはまだないので、自分でビルドします。ほかのライブラリは要りません。
 
-1. このリポジトリをクローンし、`Flickdrop.xcodeproj` を開く
-2. ターゲットの Signing & Capabilities で、自分の Team を選ぶ
+### ターミナルでビルドする
+
+```sh
+git clone https://github.com/shun-tdu/flickdrop-public.git
+cd flickdrop-public
+xcodebuild -project Flickdrop.xcodeproj -scheme Flickdrop -configuration Release \
+  -derivedDataPath build CODE_SIGN_IDENTITY=- build
+```
+
+`** BUILD SUCCEEDED **` と出たら、「アプリケーション」フォルダに入れて起動します。
+
+```sh
+cp -R build/Build/Products/Release/Flickdrop.app /Applications/
+open /Applications/Flickdrop.app
+```
+
+メニューバーに ◎ が出れば完了です。
+
+`xcodebuild` が見つからない、または Xcode が必要だと言われたら、次を実行してからやり直してください。
+
+```sh
+sudo xcode-select -s /Applications/Xcode.app
+```
+
+#### 何度もビルドする場合
+
+上の手順は、Apple Account なしで使える簡易的な署名です。ビルドし直すと別のアプリとみなされ、アクセシビリティなどの許可の付け直しが必要になることがあります。
+
+Xcode の Settings → Accounts に Apple Account を登録してあれば、`CODE_SIGN_IDENTITY=-` の代わりに自分の Team ID を指定すると、許可が外れにくくなります。
+
+```sh
+xcodebuild -project Flickdrop.xcodeproj -scheme Flickdrop -configuration Release \
+  -derivedDataPath build DEVELOPMENT_TEAM=自分のTeamID build
+```
+
+### Xcode でビルドする
+
+1. `Flickdrop.xcodeproj` を開く
+2. ターゲット「Flickdrop」の Signing & Capabilities で、自分の Team を選ぶ
 3. ⌘R で起動する
 
-普段使いするなら、Release でビルドした `Flickdrop.app` を「アプリケーション」フォルダに入れてください。起動すると、メニューバーに ◎ が出ます。
+⌘R で動くのは開発用のアプリです。普段使いするなら、ターミナルの手順で「アプリケーション」フォルダに入れてください。Team を選ぶと、プロジェクトファイルに Team ID が書き込まれます。変更を公開するときは含めないでください。
+
+### 更新する
+
+1. メニューバーの ◎ から「終了」を選ぶ
+2. `git pull` で新しいコードを取得し、もう一度ビルドする
+3. 「アプリケーション」フォルダの古い `Flickdrop.app` をゴミ箱に入れてから、新しいものを入れる
+
+設定はアプリとは別の場所にあるので、そのまま残ります。
 
 ## 使い方
 
