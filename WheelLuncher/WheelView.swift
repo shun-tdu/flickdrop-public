@@ -304,14 +304,7 @@ struct WheelView: View {
             .animation(motion(.spring(duration: 0.15, bounce: 0.15)), value: model.isPresented)
             film
             labels
-            // 中央: 選択中のアクション名（未選択なら何も出さない）
-            if let slot = model.selectedSlot {
-                Text(slot.label)
-                    .font(.callout.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-            }
+            if let slot = model.selectedSlot { center(slot) }
         }
         .frame(width: WheelGeometry.panelSize, height: WheelGeometry.panelSize)
         .onChange(of: model.selectedIndex) { old, new in
@@ -449,6 +442,25 @@ struct WheelView: View {
         }
         .foregroundStyle(.white)
         .shadow(color: .black.opacity(0.65), radius: 2.5, y: 1)
+    }
+
+    /// 選択中のアイコンと名前。操作に遅れて見えないように、切り替えには動きを付けない
+    private func center(_ slot: Slot) -> some View {
+        VStack(spacing: 3) {
+            SlotIcon(slot: slot, appIconSize: 40)
+                .font(.system(size: 28))
+                .frame(height: 40)
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.5), radius: 2.5, y: 1)
+            Text(slot.label)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .glassEffect(.regular, in: .capsule)
+        }
+        // 内側へ膨らんだ輪の縁に重ならない幅
+        .frame(width: 74)
     }
 
     private func label(_ slot: Slot, angle: Double, radius: Double, isSelected: Bool, isDimmed: Bool) -> some View {
