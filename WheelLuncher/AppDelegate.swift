@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let trackpad = TrackpadMonitor()
     private enum Trigger { case hotKey, trackpad }
     private var activeTrigger: Trigger?
+    private var pendingClose: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // パネルは起動時に作って使い回す（表示遅延ゼロのため）
@@ -159,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showWheel(by trigger: Trigger) {
         guard activeTrigger == nil else { return }
         activeTrigger = trigger
+        pendingClose?.cancel()
         // 3本指ドラッグはボタンを押した扱いになるので、下のウィンドウに渡さずパネルで受ける
         panel.ignoresMouseEvents = trigger != .trackpad
         center = NSEvent.mouseLocation
@@ -218,12 +220,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func hideWheel(by trigger: Trigger, runsSelection: Bool) {
         guard activeTrigger == trigger else { return }
         activeTrigger = nil
-        panel.orderOut(nil)
         panel.ignoresMouseEvents = true
-        model.isPresented = false
         mouseMonitors.forEach { NSEvent.removeMonitor($0) }
         mouseMonitors.removeAll()
+        model.close()
         if runsSelection { model.runSelected() }
-        model.clearSelection()
+
+        let finish = DispatchWorkItem { [weak self] in
+            self?.panel.orderOut(nil)
+            self?.model.clearSelection()
+        }
+        pendingClose = finish
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : WheelView.closeDuration
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: finish)
     }
 }

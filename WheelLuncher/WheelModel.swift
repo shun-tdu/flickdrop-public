@@ -216,8 +216,16 @@ struct ChromeProfileAction: ActionExecuting {
     }
 
     func execute() {
-        // 引数で起動すると毎回ウインドウが増えるので、まずメニューで切り替える
-        if ChromeProfileMenu.select(menuTitles) { return }
+        // Chrome の応答を待つ間に、ホイールの閉じる動きが止まらないようにする
+        Task {
+            // 引数で起動すると毎回ウインドウが増えるので、まずメニューで切り替える
+            let menuTitles = menuTitles
+            if await Task.detached(operation: { ChromeProfileMenu.select(menuTitles) }).value { return }
+            launch()
+        }
+    }
+
+    private func launch() {
         let folderName = Self.folderName(directory)
         guard !folderName.isEmpty,
               let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) else { return }
@@ -588,14 +596,28 @@ enum WheelGeometry {
 final class WheelModel {
     /// 開くアニメーションの開始に使う
     var isPresented = false
+    /// 選んだ項目へ吸い込まれる間は、選択を残したまま閉じる
+    private(set) var isClosing = false
     private(set) var selectedIndex: Int?
     private(set) var selectedChildIndex: Int?
+    /// 未選択の範囲より外にある指の位置。角度は上を 0 とする時計回り
+    private(set) var pointer: Pointer?
     private(set) var slots: [Slot] = WheelConfig.default.profiles[0].slots
 
     let store: SettingsStore
 
+    struct Pointer: Equatable {
+        var angle: Double
+        var distance: Double
+    }
+
     init(store: SettingsStore) {
         self.store = store
+    }
+
+    func close() {
+        isClosing = true
+        isPresented = false
     }
 
     /// ホイールを開く直前に呼ぶ。設定を読み直し、前面アプリ用プロファイルがあれば切り替える。
@@ -609,6 +631,8 @@ final class WheelModel {
         for i in slots.indices {
             if case .commonWheel = slots[i].action { slots[i].children = common.filter(\.fitsInFolder) }
         }
+        isClosing = false
+        isPresented = false
         clearSelection()
     }
 
@@ -629,6 +653,7 @@ final class WheelModel {
     func clearSelection() {
         selectedIndex = nil
         selectedChildIndex = nil
+        pointer = nil
     }
 
     /// ホイール中心からの距離で選択を更新する（y は上向き）
@@ -637,6 +662,7 @@ final class WheelModel {
         let deadZone = selectedIndex == nil ? WheelGeometry.deadZoneExit : WheelGeometry.deadZoneEnter
         guard distance > deadZone, !slots.isEmpty else { return clearSelection() }
         let angle = atan2(dx, dy)
+        pointer = Pointer(angle: angle, distance: distance)
         let margin = WheelGeometry.boundaryMargin / distance
         let isOutside = distance > (selectedChildIndex == nil
             ? WheelGeometry.outerRingEnter : WheelGeometry.outerRingExit)
