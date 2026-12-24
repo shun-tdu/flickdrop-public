@@ -29,6 +29,8 @@ struct Slot: Codable, Identifiable{
     var symbol: String
     /// "#RRGGBB"。nil なら記号だけを出す
     var color: String?
+    /// フォルダをダイヤルで開いたときの並び。false なら新しい順
+    var sortsByName = false
     var action: ActionKind
     
     init(label: String, symbol: String, action: ActionKind){
@@ -43,6 +45,7 @@ struct Slot: Codable, Identifiable{
         label = try c.decode(String.self, forKey: .label)
         symbol = try c.decode(String.self, forKey: .symbol)
         color = try c.decodeIfPresent(String.self, forKey: .color)
+        sortsByName = try c.decodeIfPresent(Bool.self, forKey: .sortsByName) ?? false
         action = try c.decode(ActionKind.self, forKey: .action)
     }
 }
@@ -117,6 +120,9 @@ struct Appearance: Codable, Equatable {
     var ripple = true
     var jelly = true
     var iconsFollowFinger = false
+    var dialNameList = true
+    var dialFolderColors = true
+    var dialFolderInitials = true
 }
 
 extension Appearance {
@@ -126,6 +132,9 @@ extension Appearance {
         ripple = try c.decodeIfPresent(Bool.self, forKey: .ripple) ?? ripple
         jelly = try c.decodeIfPresent(Bool.self, forKey: .jelly) ?? jelly
         iconsFollowFinger = try c.decodeIfPresent(Bool.self, forKey: .iconsFollowFinger) ?? iconsFollowFinger
+        dialNameList = try c.decodeIfPresent(Bool.self, forKey: .dialNameList) ?? dialNameList
+        dialFolderColors = try c.decodeIfPresent(Bool.self, forKey: .dialFolderColors) ?? dialFolderColors
+        dialFolderInitials = try c.decodeIfPresent(Bool.self, forKey: .dialFolderInitials) ?? dialFolderInitials
     }
 }
 
@@ -133,6 +142,8 @@ struct WheelConfig: Codable {
     var profiles: [Profile]
     var hotKey: HotKey = .default
     var opensWithTrackpad = true
+    /// ダイヤルを、マウスの1段で何件進めるか
+    var dialScrollSpeed = 1.0
     var appearance = Appearance()
 
     static let `default` = WheelConfig(profiles: [
@@ -155,6 +166,7 @@ extension WheelConfig {
         profiles = try c.decode([Profile].self, forKey: .profiles)
         hotKey = try c.decodeIfPresent(HotKey.self, forKey: .hotKey) ?? .default
         opensWithTrackpad = try c.decodeIfPresent(Bool.self, forKey: .opensWithTrackpad) ?? true
+        dialScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .dialScrollSpeed) ?? 1
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? Appearance()
         if profiles.isEmpty {
             throw DecodingError.dataCorruptedError(forKey: .profiles, in: c, debugDescription: "profiles が空です")
@@ -597,6 +609,7 @@ enum WheelGeometry {
     static let boundaryMargin = 6.0
 
     static let holeRadius = 56.0
+    static let dialHoleRadius = 104.0
     static let innerRingRadius = 160.0
     static let outerRingInnerRadius = 176.0
     static let outerRingRadius = 260.0
@@ -622,7 +635,10 @@ final class WheelModel {
     private(set) var selectedChildIndex: Int?
     /// 未選択の範囲より外にある指の位置。角度は上を 0 とする時計回り
     private(set) var pointer: Pointer?
+    /// フォルダの項目から外へ押し出すと、中のファイルを選ぶダイヤルになる
+    private(set) var dial: Dial?
     private(set) var appearance = Appearance()
+    private(set) var dialScrollSpeed = 1.0
     private(set) var slots: [Slot] = WheelConfig.default.profiles[0].slots
 
     let store: SettingsStore
@@ -636,7 +652,8 @@ final class WheelModel {
         self.store = store
     }
 
-    func close() {
+    func close(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        dial?.settle(at: time)
         isClosing = true
         isPresented = false
     }
@@ -645,6 +662,7 @@ final class WheelModel {
     func prepare(frontmostBundleID: String?) {
         let config = store.load()
         appearance = config.appearance
+        dialScrollSpeed = config.dialScrollSpeed
         let profile = config.profiles.first { $0.appBundleID == frontmostBundleID }
             ?? config.profiles.first { $0.appBundleID == nil }
             ?? config.profiles[0]
@@ -676,15 +694,17 @@ final class WheelModel {
         selectedIndex = nil
         selectedChildIndex = nil
         pointer = nil
+        dial = nil
     }
 
     /// ホイール中心からの距離で選択を更新する（y は上向き）
-    func select(dx: Double, dy: Double) {
+    func select(dx: Double, dy: Double, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let distance = hypot(dx, dy)
         let deadZone = selectedIndex == nil ? WheelGeometry.deadZoneExit : WheelGeometry.deadZoneEnter
         guard distance > deadZone, !slots.isEmpty else { return clearSelection() }
         let angle = atan2(dx, dy)
         pointer = Pointer(angle: angle, distance: distance)
+        if let dial { return dial.turn(to: angle, at: time) }
         let margin = WheelGeometry.boundaryMargin / distance
         let isOutside = distance > (selectedChildIndex == nil
             ? WheelGeometry.outerRingEnter : WheelGeometry.outerRingExit)
@@ -700,6 +720,13 @@ final class WheelModel {
             }
         }
 
+        if isOutside, let selectedIndex, case .openFile(let path) = slots[selectedIndex].action, Dial.isBrowsable(path) {
+            let dial = Dial(angle: angle, at: time)
+            dial.load(folder: path, sortsByName: slots[selectedIndex].sortsByName)
+            self.dial = dial
+            return
+        }
+
         guard isOutside, let selectedIndex, !openChildren.isEmpty else {
             selectedChildIndex = nil
             return
@@ -712,7 +739,8 @@ final class WheelModel {
         selectedChildIndex = min(max(Int(position.rounded()), 0), count - 1)
     }
 
-    func runSelected() {
+    func runSelected(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        if let dial, dial.isIntentional(at: time), let item = dial.selected { return item.run() }
         selectedSlot?.action.executor?.execute()
     }
 }

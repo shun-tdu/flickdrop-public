@@ -212,6 +212,10 @@ final class SettingsModel {
         edit { $0.appearance[keyPath: element] = isOn }
     }
 
+    func setDialScrollSpeed(_ speed: Double) {
+        edit { $0.dialScrollSpeed = speed }
+    }
+
     // MARK: プロファイル
 
     var appProfiles: [Profile] { config.profiles.filter { $0.appBundleID != nil } }
@@ -466,16 +470,52 @@ private struct GeneralTab: View {
                 Text("2回目に触れたまま滑らせて選び、指を離すと実行します。macOS のアクセシビリティ設定で「3本指のドラッグ」をオンにしておく必要があります。")
                     .foregroundStyle(.secondary)
             }
+            Section("ダイヤル") {
+                LabeledContent {
+                    Slider(value: scrollSpeedIndex, in: 0...Double(Self.scrollSpeeds.count - 1), step: 1) {
+                        EmptyView()
+                    } minimumValueLabel: {
+                        Text("遅い")
+                    } maximumValueLabel: {
+                        Text("速い")
+                    }
+                    .frame(width: 240)
+                } label: {
+                    Text("スクロールの速さ")
+                    Text(scrollSpeedDetail)
+                }
+            }
             Section("ホイールの見た目") {
                 appearanceToggle("水面の光", "ガラスの中で淡い光がゆらぎます。", \.waterLight)
                 appearanceToggle("選択時の波紋", "選ぶ項目が変わると、そこから波紋が広がります。", \.ripple)
                 appearanceToggle("ゼリーの揺れ", "指の方向へ輪がたわみ、止めると揺れて戻ります。", \.jelly)
                 appearanceToggle("アイコンが指についてくる", "選んだアイコンが指の側へ寄り、隣は少しよけます。", \.iconsFollowFinger)
+                appearanceToggle("ダイヤルの真ん中に名前の一覧", "選んでいる項目の前後の名前も並べます。", \.dialNameList)
+                appearanceToggle("ダイヤルのフォルダを色分け", "10件で色が1周するので、どれだけ進んだか分かります。", \.dialFolderColors)
+                appearanceToggle("ダイヤルのフォルダに頭文字", "フォルダのアイコンに、名前の最初の文字を付けます。", \.dialFolderInitials)
             }
             PermissionSection()
             BackupSection(model: model)
         }
         .formStyle(.grouped)
+    }
+
+    private static let scrollSpeeds = [0.1, 0.2, 0.25, 1.0 / 3, 0.5, 1, 1.5, 2, 3, 4]
+
+    private var scrollSpeedIndex: Binding<Double> {
+        let speeds = Self.scrollSpeeds
+        return Binding(
+            get: {
+                let speed = model.config.dialScrollSpeed
+                return Double(speeds.indices.min { abs(speeds[$0] - speed) < abs(speeds[$1] - speed) } ?? 0)
+            },
+            set: { model.setDialScrollSpeed(speeds[Int($0)]) }
+        )
+    }
+
+    private var scrollSpeedDetail: String {
+        let speed = model.config.dialScrollSpeed
+        return speed < 1 ? "マウスの\(Int((1 / speed).rounded()))段で1件進みます。" : "マウスの1段で\(speed.formatted())件進みます。"
     }
 
     private func appearanceToggle(_ title: String, _ detail: String, _ element: WritableKeyPath<Appearance, Bool>) -> some View {
@@ -558,7 +598,7 @@ private struct BackupSection: View {
         } header: {
             Text("バックアップ")
         } footer: {
-            Text("読み込むと、今のホイールをすべて置き換えます（⌘Z で戻せます）。起動キーと見た目は変わりません。書き出したファイルには定型文もそのまま入るので、人に渡すときは注意してください。")
+            Text("読み込むと、今のホイールをすべて置き換えます（⌘Z で戻せます）。「一般」の設定は変わりません。書き出したファイルには定型文もそのまま入るので、人に渡すときは注意してください。")
                 .foregroundStyle(.secondary)
         }
     }
@@ -964,6 +1004,18 @@ private struct SlotEditor: View {
                         .help(path)
                     Button("選択…", action: chooseFile)
                 }
+            }
+            if Dial.isBrowsable(path) {
+                Picker("ダイヤルの並び", selection: Binding(
+                    get: { slot.sortsByName },
+                    set: { isOn in model.updateSlot(slot.id) { $0.sortsByName = isOn } }
+                )) {
+                    Text("新しい順").tag(false)
+                    Text("名前順").tag(true)
+                }
+                Text("ホイールで輪の外まで押し出すと、中のファイルを回して選べます。マウスのスクロールでも回せます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if !path.isEmpty, !FileManager.default.fileExists(atPath: path) {
                 Text("見つかりません。移動したか、名前が変わった可能性があります。")

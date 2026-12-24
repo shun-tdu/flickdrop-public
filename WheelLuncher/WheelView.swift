@@ -109,6 +109,7 @@ struct RingSector: Shape {
 /// 中央のしずくが広がって輪になる。閉じるときは、選んだ項目の位置へ縮む
 private struct WheelRing: Shape {
     let progress: Double
+    var hole = WheelGeometry.holeRadius
     var phase = 0.0
     var amplitude = 2.4
     var lean = CGSize.zero
@@ -129,7 +130,7 @@ private struct WheelRing: Shape {
         bulge.inward *= shown
         bulge.outward *= shown
         return RingSector(start: 0, end: 2 * .pi,
-                          inner: max(WheelGeometry.holeRadius * (progress * 1.4 - 0.4), 0.1),
+                          inner: max(hole * (progress * 1.4 - 0.4), 0.1),
                           outer: droplet + (WheelGeometry.innerRingRadius - droplet) * max(progress, 0),
                           bulge: bulge,
                           wobble: Wobble(amplitude: amplitude * shown + 14 * shown * (1 - shown), phase: phase + 3 * (1 - shown)),
@@ -532,6 +533,168 @@ private struct Ripple: View {
     }
 }
 
+/// フォルダは見た目がどれも同じなので、色と頭文字で見分けられるようにする
+private struct DialIcon: View {
+    let item: DialItem
+    let index: Int
+    let image: NSImage
+    let size: Double
+    let appearance: Appearance
+
+    var body: some View {
+        if item.isFolder, appearance.dialFolderColors || appearance.dialFolderInitials {
+            Image(systemName: "folder.fill")
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(Self.color(index, appearance).gradient)
+                .overlay {
+                    if appearance.dialFolderInitials, let initial {
+                        Text(initial)
+                            .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
+                            .foregroundStyle(.black.opacity(0.75))
+                            // フォルダのつまみの分だけ、中央より下に見える
+                            .offset(y: size * 0.05)
+                    }
+                }
+        } else {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+        }
+    }
+
+    static func color(_ index: Int, _ appearance: Appearance) -> Color {
+        Color(hue: appearance.dialFolderColors ? Double(index % 10) / 10 : 0.56, saturation: 0.5, brightness: 0.95)
+    }
+
+    private var initial: String? {
+        item.title.first { $0.isLetter || $0.isNumber }.map { String($0).uppercased() }
+    }
+}
+
+/// 選択中の1件が指の下に来るように、前後の項目を輪に並べる
+private struct DialItems: View {
+    let model: WheelModel
+    let dial: Dial
+    let radius: Double
+
+    var body: some View {
+        let position = dial.position
+        ZStack {
+            ForEach(Array(dial.items.enumerated()).filter { abs(Double($0.offset) - position) < 8.5 }, id: \.element.id) { k, item in
+                let difference = Double(k) - position
+                let angle = (model.pointer?.angle ?? 0) + difference * Dial.step
+                if let image = dial.images[item.id] {
+                    DialIcon(item: item, index: k, image: image, size: 26, appearance: model.appearance)
+                        .frame(width: 26, height: 26)
+                        .scaleEffect(1 + 0.4 * max(1 - abs(difference), 0))
+                        .opacity(1 - abs(difference) / 9)
+                        .offset(x: sin(angle) * radius, y: -cos(angle) * radius)
+                        .zIndex(-abs(difference))
+                }
+            }
+        }
+        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+    }
+}
+
+private struct DialCenter: View {
+    let dial: Dial
+    let appearance: Appearance
+
+    var body: some View {
+        VStack(spacing: 5) {
+            if let item = dial.selected, appearance.dialNameList {
+                if !item.isFolder, let image = dial.images[item.id] {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(.rect(cornerRadius: 4))
+                        .frame(width: 84, height: 50)
+                        .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
+                }
+                nameList(reach: item.isFolder ? 2 : 1, detail: item.detail)
+            } else if let item = dial.selected {
+                if let image = dial.images[item.id] {
+                    DialIcon(item: item, index: dial.index, image: image, size: 92, appearance: appearance)
+                        .clipShape(.rect(cornerRadius: 5))
+                        .frame(width: 110, height: 92)
+                        .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
+                }
+                VStack(spacing: 1) {
+                    Text(item.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.center)
+                    Text("\(item.detail)・\(dial.index + 1)/\(dial.items.count)")
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .opacity(0.75)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .glassEffect(.regular, in: .rect(cornerRadius: 12))
+            } else if let message = dial.message {
+                Text(message)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .glassEffect(.regular, in: .capsule)
+            }
+        }
+        .frame(width: 156)
+        .background {
+            if appearance.dialNameList, dial.selected != nil {
+                // ガラスを敷くと、すぐ外の輪が映り込んで文字が読みにくい
+                Circle()
+                    .fill(.black.opacity(0.6))
+                    .stroke(.white.opacity(0.3), lineWidth: 0.7)
+                    // 内側へ膨らんだ輪に重ならない大きさ
+                    .frame(width: 176, height: 176)
+            }
+        }
+    }
+
+    private func nameList(reach: Int, detail: String) -> some View {
+        let rowHeight = 21.0
+        // アニメーションを付けるとコマ落ちするので、回した量に直接連動させ、各項目の近くでは吸い付かせる
+        let base = dial.position.rounded(.down)
+        let t = min(max((dial.position - base - 0.25) / 0.5, 0), 1)
+        let scroll = base + t * t * (3 - 2 * t)
+        return VStack(spacing: 2) {
+            ZStack {
+                ForEach(max(dial.index - 4, 0)..<min(dial.index + 5, dial.items.count), id: \.self) { k in
+                    let distance = abs(k - dial.index)
+                    HStack(spacing: 5) {
+                        if dial.items[k].isFolder, appearance.dialFolderColors {
+                            Circle().fill(DialIcon.color(k, appearance)).frame(width: 6, height: 6)
+                        }
+                        Text(dial.items[k].title)
+                            .font(.system(size: 13, weight: distance == 0 ? .bold : .regular))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .scaleEffect(distance == 0 ? 1 : 0.86, anchor: .leading)
+                    .opacity(distance == 0 ? 1 : distance > reach ? 0 : distance == 1 ? 0.65 : 0.4)
+                    .offset(y: (Double(k) - scroll) * rowHeight)
+                }
+            }
+            .frame(height: rowHeight * Double(2 * reach + 1))
+            .clipped()
+            Text("\(detail)・\(dial.index + 1)/\(dial.items.count)")
+                .font(.caption2)
+                .monospacedDigit()
+                .opacity(0.75)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+    }
+}
+
 struct WheelView: View {
     var model: WheelModel
 
@@ -548,6 +711,7 @@ struct WheelView: View {
     private let glass = Glass.clear.tint(.black.opacity(0.06))
 
     private let ringLabelRadius = 109.0
+    private let dialRadius = (WheelGeometry.dialHoleRadius + WheelGeometry.innerRingRadius) / 2
     private let fanLabelRadius = (WheelGeometry.outerRingInnerRadius + WheelGeometry.outerRingRadius) / 2
 
     var body: some View {
@@ -557,9 +721,12 @@ struct WheelView: View {
                     let lean = leanTarget
                     AnimatedValue(value: lean.width) { x in
                         AnimatedValue(value: lean.height) { y in
-                            layers(ring: WheelRing(progress: wheelProgress, phase: phase,
-                                                   amplitude: amplitude,
-                                                   lean: CGSize(width: x, height: y), sink: sink))
+                            AnimatedValue(value: model.dial == nil ? WheelGeometry.holeRadius : WheelGeometry.dialHoleRadius) { hole in
+                                layers(ring: WheelRing(progress: wheelProgress, hole: hole, phase: phase,
+                                                       amplitude: amplitude,
+                                                       lean: CGSize(width: x, height: y), sink: sink))
+                            }
+                            .animation(motion(.spring(duration: 0.22, bounce: 0.2)), value: model.dial == nil)
                         }
                         .animation(jelly, value: lean.height)
                     }
@@ -569,7 +736,14 @@ struct WheelView: View {
             }
             .animation(presentation, value: model.isPresented)
             labels
-            if let slot = model.selectedSlot, model.isPresented { center(slot) }
+                .opacity(model.dial == nil ? 1 : 0)
+                .animation(.easeOut(duration: 0.08), value: model.dial == nil)
+            if let dial = model.dial, model.isPresented {
+                DialItems(model: model, dial: dial, radius: dialRadius)
+                DialCenter(dial: dial, appearance: model.appearance)
+            } else if let slot = model.selectedSlot, model.isPresented {
+                center(slot)
+            }
         }
         .frame(width: WheelGeometry.panelSize, height: WheelGeometry.panelSize)
         .onChange(of: model.selectedIndex) { old, new in
@@ -593,6 +767,9 @@ struct WheelView: View {
     /// 選択中の項目の、中心からの位置
     private var selectedPosition: CGSize {
         guard let index = model.selectedIndex else { return .zero }
+        if model.dial != nil, let angle = model.pointer?.angle {
+            return CGSize(width: sin(angle) * dialRadius, height: -cos(angle) * dialRadius)
+        }
         var angle = model.slotAngle(index)
         var radius = ringLabelRadius
         if let child = model.selectedChildIndex {
@@ -675,7 +852,7 @@ struct WheelView: View {
             case .rim:
                 rim(ring.bulged(bulge)).opacity(min(max(wheelProgress, 0), 1))
             case .pool:
-                pool(at: bulge, radius: ringLabelRadius, size: 55)
+                pool(at: bulge, radius: model.dial == nil ? ringLabelRadius : dialRadius, size: 55)
             case .outline:
                 ring.bulged(bulge)
             }

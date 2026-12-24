@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum Trigger { case hotKey, trackpad }
     private var activeTrigger: Trigger?
     private var pendingClose: DispatchWorkItem?
+    private var dialTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // パネルは起動時に作って使い回す（表示遅延ゼロのため）
@@ -199,6 +200,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }) {
             mouseMonitors.append(local)
         }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            MainActor.assumeIsolated { _ = self?.scrollDial(event) }
+        }) {
+            mouseMonitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.scrollDial(event) == true } ? nil : event
+        }) {
+            mouseMonitors.append(local)
+        }
+    }
+
+    /// ダイヤルが開いていれば回して true を返す
+    private func scrollDial(_ event: NSEvent) -> Bool {
+        guard let dial = model.dial else { return false }
+        // 惰性で動き続けると、離したときに狙った項目からずれる
+        guard event.momentumPhase.isEmpty, event.scrollingDeltaY != 0 else { return true }
+        let previous = dial.index
+        // 向きは、macOS のスクロール方向の設定で一覧を送るときと同じにする
+        let delta = -event.scrollingDeltaY
+        if event.hasPreciseScrollingDeltas {
+            dial.scroll(by: delta / 18 * model.dialScrollSpeed, isStepped: false)
+        } else {
+            dial.scroll(by: (delta < 0 ? -1 : 1) * min(max(abs(delta).rounded(), 1), 8) * model.dialScrollSpeed, isStepped: true)
+        }
+        if dial.index != previous { giveHapticFeedback() }
+        return true
+    }
+
+    private func giveHapticFeedback() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    private func updateDialTimer() {
+        guard model.dial != nil else {
+            guard dialTimer != nil else { return }
+            dialTimer?.invalidate()
+            dialTimer = nil
+            panel.ignoresMouseEvents = activeTrigger != .trackpad
+            return
+        }
+        guard dialTimer == nil else { return }
+        // スクロールが下のウインドウに渡らないようにパネルで受ける。
+        // その間はマウスの移動が通知されないことがあるので、位置を自分で見に行く
+        panel.ignoresMouseEvents = false
+        var last = NSEvent.mouseLocation
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.model.dial?.advance()
+                let location = NSEvent.mouseLocation
+                guard location != last else { return }
+                last = location
+                self.updateSelection()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dialTimer = timer
     }
 
     private func moveCursor(to point: NSPoint) {
@@ -210,16 +269,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateSelection() {
         let location = NSEvent.mouseLocation
-        let previous = model.selectedSlot?.id
+        let previous = (model.selectedSlot?.id, model.dial?.index)
         model.select(dx: location.x - center.x, dy: location.y - center.y)
-        if let current = model.selectedSlot?.id, current != previous {
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        if let current = model.selectedSlot?.id, (current, model.dial?.index) != previous {
+            giveHapticFeedback()
         }
+        updateDialTimer()
     }
 
     private func hideWheel(by trigger: Trigger, runsSelection: Bool) {
         guard activeTrigger == trigger else { return }
         activeTrigger = nil
+        dialTimer?.invalidate()
+        dialTimer = nil
         panel.ignoresMouseEvents = true
         mouseMonitors.forEach { NSEvent.removeMonitor($0) }
         mouseMonitors.removeAll()
