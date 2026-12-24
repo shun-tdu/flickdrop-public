@@ -19,6 +19,12 @@ struct WheelApp: App {
         .restorationBehavior(.disabled)
         .commands {
             CommandGroup(replacing: .appSettings) { OpenSettingsButton() }
+            CommandGroup(replacing: .undoRedo) {
+                Button("取り消す") { undoOrRedo(#selector(UndoManager.undo), \.canUndo, appDelegate.settings.undo) }
+                    .keyboardShortcut("z")
+                Button("やり直す") { undoOrRedo(#selector(UndoManager.redo), \.canRedo, appDelegate.settings.redo) }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
         }
 
         Window("ショートカットを配置", id: "shortcuts") {
@@ -27,6 +33,16 @@ struct WheelApp: App {
         .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
+    }
+}
+
+/// 文字の入力中は、その欄の取り消しを優先する
+@MainActor
+private func undoOrRedo(_ selector: Selector, _ isPossible: KeyPath<UndoManager, Bool>, _ fallback: () -> Void) {
+    if let text = NSApp.keyWindow?.firstResponder as? NSTextView, let manager = text.undoManager, manager[keyPath: isPossible] {
+        manager.perform(selector)
+    } else {
+        fallback()
     }
 }
 

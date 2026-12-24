@@ -46,7 +46,10 @@ final class SettingsModel {
 
     private func load() {
         do {
-            config = Self.withUniqueIDs(try store.read())
+            let loaded = Self.withUniqueIDs(try store.read())
+            // 外で書き換えられた後に取り消すと、その変更まで消えてしまう
+            if Self.encoded(loaded.profiles) != Self.encoded(config.profiles) { clearHistory() }
+            config = loaded
             isUnreadable = false
         } catch {
             isUnreadable = true
@@ -68,9 +71,21 @@ final class SettingsModel {
         NSWorkspace.shared.open(store.fileURL)
     }
 
-    private func edit(_ change: (inout WheelConfig) -> Void) {
+    /// typingID が同じ編集が続く間は、文字入力や色選びとみなして1回分にまとめる
+    private func edit(typingID: UUID? = nil, _ change: (inout WheelConfig) -> Void) {
         guard !isUnreadable else { return }
+        let previous = config.profiles
         change(&config)
+        if Self.encoded(previous) != Self.encoded(config.profiles) {
+            let continues = typingID != nil && typingID == lastTyping?.id && Date().timeIntervalSince(lastTyping!.date) < 1
+            if !continues { undoStack = undoStack.suffix(49) + [previous] }
+            redoStack = []
+            lastTyping = typingID.map { ($0, Date()) }
+        }
+        save()
+    }
+
+    private func save() {
         fixSelection()
         do {
             try store.save(config)
@@ -78,6 +93,51 @@ final class SettingsModel {
         } catch {
             saveError = error.localizedDescription
         }
+    }
+
+    // MARK: 取り消し
+
+    // 起動キーなどは登録し直しが要るので、ホイールの中身だけを対象にする
+    @ObservationIgnored private var undoStack: [[Profile]] = []
+    @ObservationIgnored private var redoStack: [[Profile]] = []
+    @ObservationIgnored private var lastTyping: (id: UUID, date: Date)?
+
+    func undo() { restore(from: \.undoStack, to: \.redoStack) }
+    func redo() { restore(from: \.redoStack, to: \.undoStack) }
+
+    private func restore(from source: ReferenceWritableKeyPath<SettingsModel, [[Profile]]>,
+                         to destination: ReferenceWritableKeyPath<SettingsModel, [[Profile]]>) {
+        guard !isUnreadable, let profiles = self[keyPath: source].popLast() else { return NSSound.beep() }
+        self[keyPath: destination].append(config.profiles)
+        config.profiles = profiles
+        lastTyping = nil
+        save()
+    }
+
+    private func clearHistory() {
+        undoStack = []
+        redoStack = []
+        lastTyping = nil
+    }
+
+    private static func encoded(_ profiles: [Profile]) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try? encoder.encode(profiles)
+    }
+
+    // MARK: 書き出しと読み込み
+
+    func exportConfig(to url: URL) throws {
+        try Data(contentsOf: store.fileURL).write(to: url, options: .atomic)
+    }
+
+    /// 起動キーなどは Mac ごとに違うので、ホイールの中身だけを置き換える
+    func importProfiles(from url: URL) throws {
+        let imported = Self.withUniqueIDs(try JSONDecoder().decode(WheelConfig.self, from: Data(contentsOf: url)))
+        guard imported.profiles.contains(where: { $0.appBundleID == nil }),
+              imported.profiles.allSatisfy({ !$0.slots.isEmpty }) else { throw CocoaError(.fileReadCorruptFile) }
+        edit { $0.profiles = imported.profiles }
     }
 
     // 手書き JSON で id ごとコピーされると、別のスロットを編集してしまう
@@ -271,7 +331,7 @@ final class SettingsModel {
 
     private func editSiblings(in folderID: UUID?, _ change: (inout [Slot]) -> Void) {
         if let folderID {
-            updateSlot(folderID) { folder in
+            updateSlot(folderID, isTyping: false) { folder in
                 var slots = folder.children ?? []
                 change(&slots)
                 folder.children = slots
@@ -281,7 +341,7 @@ final class SettingsModel {
         }
     }
 
-    func updateSlot(_ id: UUID, _ change: (inout Slot) -> Void) {
+    func updateSlot(_ id: UUID, isTyping: Bool = true, _ change: (inout Slot) -> Void) {
         func update(_ slots: inout [Slot]) -> Bool {
             for i in slots.indices {
                 if slots[i].id == id {
@@ -295,7 +355,7 @@ final class SettingsModel {
             }
             return false
         }
-        edit { config in
+        edit(typingID: isTyping ? id : nil) { config in
             for p in config.profiles.indices where update(&config.profiles[p].slots) { return }
         }
     }
@@ -376,6 +436,7 @@ private struct GeneralTab: View {
                     .foregroundStyle(.secondary)
             }
             PermissionSection()
+            BackupSection(model: model)
         }
         .formStyle(.grouped)
     }
@@ -431,6 +492,56 @@ private struct PermissionSection: View {
                 access = Self.currentAccess
                 try? await Task.sleep(for: .seconds(1))
             }
+        }
+    }
+}
+
+private struct BackupSection: View {
+    let model: SettingsModel
+    @State private var message: String?
+    @State private var isError = false
+
+    var body: some View {
+        Section {
+            LabeledContent("ホイールの設定") {
+                HStack {
+                    Button("書き出す…", action: exportConfig)
+                    Button("読み込む…", action: importConfig)
+                }
+            }
+            if let message { Text(message).foregroundStyle(isError ? .red : .secondary) }
+        } header: {
+            Text("バックアップ")
+        } footer: {
+            Text("読み込むと、今のホイールをすべて置き換えます（⌘Z で戻せます）。起動キーは変わりません。書き出したファイルには定型文もそのまま入るので、人に渡すときは注意してください。")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func exportConfig() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "WheelLuncher の設定"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        report("書き出しました") { try model.exportConfig(to: url) }
+    }
+
+    private func importConfig() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "読み込む"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        report("読み込みました") { try model.importProfiles(from: url) }
+    }
+
+    private func report(_ success: String, _ work: () throws -> Void) {
+        do {
+            try work()
+            (message, isError) = (success, false)
+        } catch is DecodingError {
+            (message, isError) = ("WheelLuncher の設定ファイルではないようです。今の設定は変えていません。", true)
+        } catch {
+            (message, isError) = ("できませんでした: \(error.localizedDescription)", true)
         }
     }
 }
@@ -559,6 +670,7 @@ private enum ActionType: String, CaseIterable {
     case runShortcut = "ショートカット App を実行"
     case chromeProfile = "Chrome のプロファイルを開く"
     case folder = "フォルダ"
+    case commonWheel = "共通ホイールを開く"
 
     init(_ action: ActionKind) {
         switch action {
@@ -570,6 +682,7 @@ private enum ActionType: String, CaseIterable {
         case .folder: self = .folder
         case .openFile: self = .openFile
         case .runShortcut: self = .runShortcut
+        case .commonWheel: self = .commonWheel
         case .chromeProfile: self = .chromeProfile
         }
     }
@@ -584,6 +697,7 @@ private enum ActionType: String, CaseIterable {
         case .folder: .folder(slots: [])
         case .openFile: .openFile(path: "")
         case .runShortcut: .runShortcut(id: "", name: "")
+        case .commonWheel: .commonWheel
         case .chromeProfile: .chromeProfile(directory: "", name: "", menuTitles: nil)
         }
     }
@@ -596,7 +710,13 @@ private struct SlotEditor: View {
     @State private var pendingType: ActionType?
 
     private var availableTypes: [ActionType] {
-        ActionType.allCases.filter { $0 != .folder || !model.isChildSelected }
+        ActionType.allCases.filter {
+            switch $0 {
+            case .folder: !model.isChildSelected
+            case .commonWheel: !model.isChildSelected && model.selectedProfile?.appBundleID != nil
+            default: true
+            }
+        }
     }
 
     var body: some View {
@@ -642,10 +762,19 @@ private struct SlotEditor: View {
     }
 
     private func setType(_ type: ActionType) {
-        guard type == .folder else { return setAction(type.initialAction) }
+        if type == .commonWheel {
+            return model.updateSlot(slot.id, isTyping: false) {
+                if $0.label == "新しい項目" { $0.label = "共通" }
+                $0.symbol = "globe"
+                $0.action = .commonWheel
+            }
+        }
+        guard type == .folder else {
+            return model.updateSlot(slot.id, isTyping: false) { $0.action = type.initialAction }
+        }
         // 元の動作を失わないように、最初の中身として残す
         let original = slot.duplicated()
-        model.updateSlot(slot.id) {
+        model.updateSlot(slot.id, isTyping: false) {
             $0.symbol = "folder"
             $0.action = .folder(slots: [original])
         }
@@ -687,6 +816,10 @@ private struct SlotEditor: View {
                     }
                 }
             }
+        case .commonWheel:
+            Text("選ぶと、共通ホイールの項目が外側に開きます。共通ホイールを変えると、ここにも反映されます。フォルダは2段までなので、共通ホイールの中のフォルダは出ません。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .openFile(let path):
             LabeledContent("場所") {
                 HStack {

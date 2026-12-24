@@ -17,6 +17,8 @@ enum ActionKind: Codable{
     case folder(slots: [Slot])
     case openFile(path: String)
     case runShortcut(id: String, name: String)
+    /// 開くときに、共通ホイールの項目を中身とするフォルダに置き換わる
+    case commonWheel
     /// menuTitles は Chrome の「プロファイル」メニューに出うる名前。手動で指定したときは nil
     case chromeProfile(directory: String, name: String, menuTitles: [String]?)
 }
@@ -54,6 +56,14 @@ extension Slot {
         }
         set {
             if let newValue { action = .folder(slots: newValue) }
+        }
+    }
+
+    /// 階層は2段までなので、フォルダはフォルダに入れられない
+    var fitsInFolder: Bool {
+        switch action {
+        case .folder, .commonWheel: false
+        default: true
         }
     }
 
@@ -526,7 +536,7 @@ extension ActionKind {
             return KeystrokeAction(keyCode: keyCode, modifiers: CGEventFlags(rawValue: modifiers))
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
-        case .folder: return nil
+        case .folder, .commonWheel: return nil
         case .openFile(let path): return OpenFileAction(path: path)
         case .runShortcut(let id, _): return RunShortcutAction(id: id)
         case .chromeProfile(let directory, let name, let menuTitles):
@@ -583,6 +593,10 @@ final class WheelModel {
             ?? config.profiles.first { $0.appBundleID == nil }
             ?? config.profiles[0]
         slots = profile.slots.isEmpty ? WheelConfig.default.profiles[0].slots : profile.slots
+        let common = config.profiles.first { $0.appBundleID == nil }?.slots ?? []
+        for i in slots.indices {
+            if case .commonWheel = slots[i].action { slots[i].children = common.filter(\.fitsInFolder) }
+        }
         clearSelection()
     }
 
