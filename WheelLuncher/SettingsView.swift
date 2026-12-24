@@ -7,6 +7,10 @@ import UniformTypeIdentifiers
 
 @Observable
 final class SettingsModel {
+    enum Tab {
+        case general, commonWheel, appWheels
+    }
+
     static let slotRange = 2...12
     static let childRange = 1...8
 
@@ -15,7 +19,8 @@ final class SettingsModel {
     private(set) var hotKeyError: String?
     private(set) var trackpadError: String?
     private(set) var saveError: String?
-    var selectedProfileID: UUID?
+    var tab = Tab.general { didSet { fixSelection() } }
+    var selectedAppProfileID: UUID?
     var selectedSlotID: UUID?
 
     private let store: SettingsStore
@@ -108,8 +113,16 @@ final class SettingsModel {
     private func restore(from source: ReferenceWritableKeyPath<SettingsModel, [[Profile]]>,
                          to destination: ReferenceWritableKeyPath<SettingsModel, [[Profile]]>) {
         guard !isUnreadable, let profiles = self[keyPath: source].popLast() else { return NSSound.beep() }
-        self[keyPath: destination].append(config.profiles)
+        let previous = config.profiles
+        self[keyPath: destination].append(previous)
         config.profiles = profiles
+        // 見えていないホイールが変わったことに気づけるように、そのホイールを表示する
+        if tab != .general, let changed = profiles.first(where: { profile in
+            Self.encoded([profile]) != Self.encoded(previous.filter { $0.id == profile.id })
+        }) {
+            if changed.appBundleID != nil { selectedAppProfileID = changed.id }
+            tab = changed.appBundleID == nil ? .commonWheel : .appWheels
+        }
         lastTyping = nil
         save()
     }
@@ -195,20 +208,27 @@ final class SettingsModel {
 
     // MARK: プロファイル
 
-    private var profileIndex: Int? { config.profiles.firstIndex { $0.id == selectedProfileID } }
+    var appProfiles: [Profile] { config.profiles.filter { $0.appBundleID != nil } }
+
+    /// 編集の対象。アプリ別ホイールのタブ以外では共通ホイール
+    private var profileIndex: Int? {
+        config.profiles.firstIndex { tab == .appWheels ? $0.id == selectedAppProfileID : $0.appBundleID == nil }
+    }
     var selectedProfile: Profile? { profileIndex.map { config.profiles[$0] } }
     var canRemoveProfile: Bool { selectedProfile?.appBundleID != nil && config.profiles.count > 1 }
 
     func addProfile(bundleID: String) {
         if let existing = config.profiles.first(where: { $0.appBundleID == bundleID }) {
-            selectedProfileID = existing.id
+            selectedAppProfileID = existing.id
             fixSelection()
             return
         }
-        let base = config.profiles.first { $0.appBundleID == nil } ?? config.profiles[0]
-        let slots = base.slots.map { $0.duplicated() }
-        let profile = Profile(appBundleID: bundleID, slots: slots)
-        selectedProfileID = profile.id
+        let slot = Slot.placeholder()
+        let profile = Profile(appBundleID: bundleID, slots: [
+            Slot(label: "共通", symbol: "globe", action: .commonWheel), slot,
+        ])
+        selectedAppProfileID = profile.id
+        selectedSlotID = slot.id
         edit { $0.profiles.append(profile) }
     }
 
@@ -261,12 +281,12 @@ final class SettingsModel {
 
     func selectProfile(bundleID: String) {
         guard let profile = profile(bundleID: bundleID) else { return }
-        selectedProfileID = profile.id
-        fixSelection()
+        selectedAppProfileID = profile.id
+        tab = .appWheels
     }
 
     func fixSelection() {
-        if profileIndex == nil { selectedProfileID = config.profiles.first?.id }
+        if !appProfiles.contains(where: { $0.id == selectedAppProfileID }) { selectedAppProfileID = appProfiles.first?.id }
         if selectedSlot == nil { selectedSlotID = selectedProfile?.slots.first?.id }
     }
 
@@ -307,7 +327,7 @@ final class SettingsModel {
 
     func addSlot(to folderID: UUID?) {
         guard canAddSlot(to: folderID) else { return }
-        let slot = Slot(label: "新しい項目", symbol: "star", action: .launchApp(bundleID: ""))
+        let slot = Slot.placeholder()
         selectedSlotID = slot.id
         editSiblings(in: folderID) { $0.append(slot) }
     }
@@ -371,9 +391,14 @@ struct SettingsView: View {
             if model.isUnreadable {
                 UnreadableConfigView(model: model)
             } else {
-                TabView {
-                    Tab("一般", systemImage: "gearshape") { GeneralTab(model: model) }
-                    Tab("ホイール", systemImage: "circle.circle") { WheelTab(model: model) }
+                TabView(selection: $model.tab) {
+                    Tab("一般", systemImage: "gearshape", value: .general) { GeneralTab(model: model) }
+                    Tab("共通ホイール", systemImage: "globe", value: .commonWheel) {
+                        WheelTab(model: model, isForApps: false)
+                    }
+                    Tab("アプリ別ホイール", systemImage: "macwindow", value: .appWheels) {
+                        WheelTab(model: model, isForApps: true)
+                    }
                 }
             }
             if let error = model.saveError {
@@ -587,47 +612,130 @@ private struct LoginItemSection: View {
 private struct WheelTab: View {
     @Bindable var model: SettingsModel
 
+    let isForApps: Bool
+
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                List(model.config.profiles, selection: $model.selectedProfileID) { profile in
-                    if let bundleID = profile.appBundleID {
-                        AppLabel(bundleID: bundleID)
-                    } else {
-                        Label("共通", systemImage: "globe")
-                    }
-                }
-                AddRemoveBar(canAdd: true, canRemove: model.canRemoveProfile,
-                             add: { if let app = PickedApp.choose() { model.addProfile(bundleID: app.bundleID) } },
-                             remove: model.removeProfile)
+        if isForApps && model.appProfiles.isEmpty {
+            ContentUnavailableView {
+                Label("アプリ別ホイールはまだありません", systemImage: "macwindow")
+            } description: {
+                Text("特定のアプリを使っている間だけ、共通ホイールの代わりに出すホイールを作れます。")
+            } actions: {
+                Button("アプリを追加…", action: addApp)
             }
-            .frame(width: 180)
-            Divider()
-            VStack(spacing: 0) {
-                List(selection: $model.selectedSlotID) {
-                    ForEach(model.rows) { row in
-                        Label {
-                            Text(row.slot.label)
-                        } icon: {
-                            SlotIcon(slot: row.slot, appIconSize: 16)
+        } else {
+            HStack(spacing: 0) {
+                if isForApps {
+                    VStack(spacing: 0) {
+                        List(model.appProfiles, selection: $model.selectedAppProfileID) { profile in
+                            AppLabel(bundleID: profile.appBundleID ?? "")
                         }
-                        .padding(.leading, row.folderID == nil ? 0 : 20)
+                        AddRemoveBar(canAdd: true, canRemove: model.canRemoveProfile,
+                                     add: addApp, remove: model.removeProfile)
                     }
-                    .onMove(perform: model.moveRows)
+                    .frame(width: 180)
+                    Divider()
                 }
-                AddRemoveBar(canAdd: model.canAddSibling, canRemove: model.canRemoveSlot,
-                             add: model.addSibling, remove: model.removeSlot)
+                VStack(spacing: 0) {
+                    WheelHeader(bundleID: isForApps ? model.selectedProfile?.appBundleID : nil)
+                    if isForApps, let profile = model.selectedProfile, let bundleID = profile.appBundleID,
+                       profile.slots.contains(where: \.controlsFrontApp) {
+                        AppAccessNotice(bundleID: bundleID).id(bundleID)
+                    }
+                    Divider()
+                    List(selection: $model.selectedSlotID) {
+                        ForEach(model.rows) { row in
+                            Label {
+                                Text(row.slot.label)
+                            } icon: {
+                                SlotIcon(slot: row.slot, appIconSize: 16)
+                            }
+                            .padding(.leading, row.folderID == nil ? 0 : 20)
+                        }
+                        .onMove(perform: model.moveRows)
+                    }
+                    AddRemoveBar(canAdd: model.canAddSibling, canRemove: model.canRemoveSlot,
+                                 add: model.addSibling, remove: model.removeSlot)
+                }
+                .frame(width: isForApps ? 200 : 240)
+                Divider()
+                if let slot = model.selectedSlot {
+                    SlotEditor(model: model, slot: slot)
+                        .id(slot.id)
+                } else {
+                    ContentUnavailableView("項目を選んでください", systemImage: "circle.circle")
+                }
             }
-            .frame(width: 200)
-            Divider()
-            if let slot = model.selectedSlot {
-                SlotEditor(model: model, slot: slot)
-                    .id(slot.id)
+            .onChange(of: model.selectedAppProfileID) { model.fixSelection() }
+        }
+    }
+
+    private func addApp() {
+        guard let app = PickedApp.choose() else { return }
+        model.addProfile(bundleID: app.bundleID)
+    }
+}
+
+/// どのホイールを編集しているかを示す
+private struct WheelHeader: View {
+    /// 共通ホイールなら nil
+    let bundleID: String?
+
+    private var appName: String? {
+        bundleID.map { id in
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { PickedApp.displayName($0) } ?? id
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            if let bundleID {
+                AppLabel(bundleID: bundleID).labelStyle(.iconOnly)
             } else {
-                ContentUnavailableView("項目を選んでください", systemImage: "circle.circle")
+                Image(systemName: "globe").foregroundStyle(.tint)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(appName.map { "\($0) のホイール" } ?? "共通ホイール").font(.headline)
+                Text(appName.map { "\($0) を使っている間だけ出ます。" } ?? "アプリ別ホイールがないときに出ます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+    }
+}
+
+private struct AppAccessNotice: View {
+    let bundleID: String
+    @State private var isAllowed = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !isAllowed {
+                Label("このアプリの操作が許可されていません", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("許可する…") {
+                    // 一度断ると確認が出ないことがあるので、許可画面も開く
+                    _ = AppAccess.isAllowed(bundleID, prompts: true)
+                    PrivacyPane.accessibility.open()
+                }
+                .controlSize(.small)
             }
         }
-        .onChange(of: model.selectedProfileID) { model.fixSelection() }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.bottom, isAllowed ? 0 : 10)
+        // 許可が変わっても通知は来ないので、表示中だけ確かめる
+        .task {
+            while !Task.isCancelled {
+                isAllowed = AppAccess.isAllowed(bundleID, prompts: false)
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 }
 
@@ -659,6 +767,12 @@ private struct AddRemoveBar: View {
 }
 
 // MARK: - スロットの編集
+
+private extension Slot {
+    static func placeholder() -> Slot {
+        Slot(label: "新しい項目", symbol: "star", action: .launchApp(bundleID: ""))
+    }
+}
 
 private enum ActionType: String, CaseIterable {
     case launchApp = "アプリを起動"

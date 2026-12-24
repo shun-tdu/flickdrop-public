@@ -59,6 +59,15 @@ extension Slot {
         }
     }
 
+    /// 前面のアプリを操作するので、そのアプリへの許可が要る
+    var controlsFrontApp: Bool {
+        switch action {
+        case .keystroke, .menuItem, .pasteText: true
+        case .folder(let slots): slots.contains(where: \.controlsFrontApp)
+        default: false
+        }
+    }
+
     /// 階層は2段までなので、フォルダはフォルダに入れられない
     var fitsInFolder: Bool {
         switch action {
@@ -409,7 +418,10 @@ enum FrontApp {
             return true
         }
         guard let app = NSWorkspace.shared.frontmostApplication,
-              AppAccess.isAllowed(app.bundleIdentifier, prompts: true) else { return false }
+              AppAccess.isAllowed(app.bundleIdentifier, prompts: true) else {
+            NSSound.beep()
+            return false
+        }
         let processID = app.processIdentifier
         let pattern = MenuKeyPattern(hotKey)
         let isPressed = await Task.detached { MenuReader.press(pattern, processID: processID) }.value
@@ -482,11 +494,11 @@ struct MenuItemAction: ActionExecuting {
               let app = NSWorkspace.shared.frontmostApplication,
               AppAccess.isAllowed(app.bundleIdentifier, prompts: true),
               let menuBarRef = axValue(AXUIElementCreateApplication(app.processIdentifier),
-                                       kAXMenuBarAttribute) else { return }
+                                       kAXMenuBarAttribute) else { return NSSound.beep() }
         let menuBar = menuBarRef as! AXUIElement
         guard let item = findMenuItem(in: menuBar, path: path) else {
             print("Wheel: menu item not found: \(path)")
-            return
+            return NSSound.beep()
         }
         AXUIElementPerformAction(item, kAXPressAction as CFString)
     }
