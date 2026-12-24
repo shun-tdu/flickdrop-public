@@ -15,8 +15,8 @@ enum ActionKind: Codable{
     case menuItem (path: [String])
     case pasteText(String)
     case folder(slots: [Slot])
-    /// url が空ならプロファイルのウインドウだけを開く
-    case chromeProfile(directory: String, name: String, url: String)
+    /// menuTitles は Chrome の「プロファイル」メニューに出うる名前。手動で指定したときは nil
+    case chromeProfile(directory: String, name: String, menuTitles: [String]?)
 }
 
 struct Slot: Codable, Identifiable{
@@ -183,24 +183,65 @@ struct ChromeProfileAction: ActionExecuting {
     static let bundleID = "com.google.Chrome"
 
     let directory: String
-    let urlString: String
+    let menuTitles: [String]
 
     /// chrome://version のパスを丸ごと貼り付けた場合も、Chrome が受け付けるフォルダ名にする
-    var folderName: String {
+    static func folderName(_ directory: String) -> String {
         (directory.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
     }
 
     func execute() {
+        // 引数で起動すると毎回ウインドウが増えるので、まずメニューで切り替える
+        if ChromeProfileMenu.select(menuTitles) { return }
+        let folderName = Self.folderName(directory)
         guard !folderName.isEmpty,
               let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) else { return }
         let configuration = NSWorkspace.OpenConfiguration()
         // 起動中の Chrome には引数が渡らないので、別プロセスとして起動し、本体へ引き継がせる
         configuration.createsNewApplicationInstance = true
         configuration.arguments = ["--profile-directory=\(folderName)"]
-        if let url = URL(string: urlString), url.scheme != nil {
-            configuration.arguments.append(url.absoluteString)
-        }
         NSWorkspace.shared.openApplication(at: app, configuration: configuration)
+    }
+}
+
+/// Chrome の「プロファイル」メニュー。選ぶと、開いているウインドウがあれば前に出る
+nonisolated enum ChromeProfileMenu {
+    private static let titles = ["プロファイル", "Profiles"]
+
+    /// 候補は具体的な順に並んでいる。プロファイルの後ろの「編集…」などは区切り線で除く
+    static func index(of candidates: [String], in titles: [String]) -> Int? {
+        let titles = titles.prefix { !$0.isEmpty }.map(normalized)
+        return candidates.lazy.filter { !$0.isEmpty }.compactMap { titles.firstIndex(of: normalized($0)) }.first
+    }
+
+    /// 括弧の全角・半角と空白は、Chrome の表示言語で変わる
+    private static func normalized(_ title: String) -> String {
+        title.replacingOccurrences(of: "（", with: "(").replacingOccurrences(of: "）", with: ")")
+            .filter { !$0.isWhitespace }
+    }
+
+    static func select(_ candidates: [String]) -> Bool {
+        guard candidates.contains(where: { !$0.isEmpty }), let (app, items) = open(),
+              let index = index(of: candidates, in: items.map { axValue($0, kAXTitleAttribute) as? String ?? "" })
+        else { return false }
+        let result = AXUIElementPerformAction(items[index], kAXPressAction as CFString)
+        // 応答待ちの時間切れでも、メニュー自体は実行されている
+        guard result == .success || result == .cannotComplete else { return false }
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        return true
+    }
+
+    private static func open() -> (app: AXUIElement, items: [AXUIElement])? {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+        guard let process = running.first else { return nil }
+        let app = AXUIElementCreateApplication(process.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 1)
+        guard let menuBar = axValue(app, kAXMenuBarAttribute) else { return nil }
+        let menu = axChildren(menuBar as! AXUIElement).first {
+            titles.contains(axValue($0, kAXTitleAttribute) as? String ?? "")
+        }
+        guard let menu else { return nil }
+        return (app, axChildren(menu).flatMap(axChildren))
     }
 }
 
@@ -257,13 +298,13 @@ private func sendKeystroke(keyCode: UInt16, modifiers: CGEventFlags) {
     }
 }
 
-private func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+private nonisolated func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
     var value: CFTypeRef?
     AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
     return value
 }
 
-private func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+private nonisolated func axChildren(_ element: AXUIElement) -> [AXUIElement] {
     (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
 }
 
@@ -290,8 +331,8 @@ extension ActionKind {
         case .menuItem(let path): return MenuItemAction(path: path)
         case .pasteText(let text): return PasteTextAction(text: text)
         case .folder: return nil
-        case .chromeProfile(let directory, _, let url):
-            return ChromeProfileAction(directory: directory, urlString: url)
+        case .chromeProfile(let directory, let name, let menuTitles):
+            return ChromeProfileAction(directory: directory, menuTitles: menuTitles ?? [name])
         }
     }
 }

@@ -482,7 +482,7 @@ private enum ActionType: String, CaseIterable {
         case .menuItem: .menuItem(path: [])
         case .pasteText: .pasteText("")
         case .folder: .folder(slots: [])
-        case .chromeProfile: .chromeProfile(directory: "", name: "", url: "")
+        case .chromeProfile: .chromeProfile(directory: "", name: "", menuTitles: nil)
         }
     }
 }
@@ -577,24 +577,21 @@ private struct SlotEditor: View {
             }
         case .openURL(let url):
             TextField("URL", text: Binding(get: { url }, set: { setAction(.openURL($0)) }),
-                      prompt: Text("https://example.com"))
+                      prompt: Text(verbatim: "https://example.com"))
         case .menuItem(let path):
             MenuPathField(path: path) { setAction(.menuItem(path: $0)) }
         case .pasteText(let text):
             TextField("定型文", text: Binding(get: { text }, set: { setAction(.pasteText($0)) }),
                       axis: .vertical)
                 .lineLimit(3...8)
-        case .chromeProfile(let directory, let name, let url):
-            ChromeProfileFields(directory: directory, name: name) { profile in
+        case .chromeProfile(let directory, let name, let menuTitles):
+            ChromeProfileFields(directory: directory, name: name, menuTitles: menuTitles) { action, label in
                 model.updateSlot(slot.id) {
-                    if !profile.name.isEmpty { $0.label = profile.name }
-                    $0.action = .chromeProfile(directory: profile.directory, name: profile.name, url: url)
+                    // 自分で付けた名前は残す
+                    if let label, $0.label == "新しい項目" || $0.label == name { $0.label = label }
+                    $0.action = action
                 }
             }
-            TextField("URL（任意）", text: Binding(
-                get: { url },
-                set: { setAction(.chromeProfile(directory: directory, name: name, url: $0)) }
-            ), prompt: Text("https://mail.google.com"))
         case .folder(let slots):
             LabeledContent("中の項目") {
                 HStack {
@@ -611,19 +608,31 @@ private struct SlotEditor: View {
 }
 
 nonisolated struct ChromeProfile: Hashable, Sendable {
+    static let settingsFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Google/Chrome/Local State")
+
     let directory: String
     let name: String
+    let menuTitles: [String]
 
-    /// Local State にはメールアドレスなども入っているが、フォルダ名と表示名だけを取り出す
-    static func loadAll() throws -> [ChromeProfile] {
-        let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Google/Chrome/Local State")
+    /// 設定ファイルにはメールアドレスなども入っているが、フォルダ名と表示名だけを取り出す
+    init(directory: String, info: [String: Any]) {
+        let localName = info["name"] as? String ?? directory
+        let accountNames = ["gaia_given_name", "gaia_name"].compactMap { info[$0] as? String }.filter { !$0.isEmpty }
+        // 名前を付けていないプロファイルは、Chrome でもアカウントの表示名だけで出る
+        let usesAccountName = info["is_using_default_name"] as? Bool == true && !accountNames.isEmpty
+        self.directory = directory
+        name = usesAccountName ? accountNames.last! : localName
+        menuTitles = accountNames.map { "\($0) (\(localName))" } + [localName] + (usesAccountName ? accountNames : [])
+    }
+
+    static func loadAll(from file: URL = settingsFile) throws -> [ChromeProfile] {
         let data = try Data(contentsOf: file)
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let profile = root["profile"] as? [String: Any],
               let cache = profile["info_cache"] as? [String: [String: Any]] else { return [] }
         return cache
-            .map { ChromeProfile(directory: $0.key, name: $0.value["name"] as? String ?? $0.key) }
+            .map { ChromeProfile(directory: $0.key, info: $0.value) }
             .sorted { $0.directory.localizedStandardCompare($1.directory) == .orderedAscending }
     }
 }
@@ -631,73 +640,91 @@ nonisolated struct ChromeProfile: Hashable, Sendable {
 private struct ChromeProfileFields: View {
     let directory: String
     let name: String
-    let onChange: (ChromeProfile) -> Void
+    let menuTitles: [String]?
+    let onChange: (_ action: ActionKind, _ label: String?) -> Void
 
     @State private var profiles: [ChromeProfile]?
-    @State private var isDenied = false
+    @State private var failure: String?
+
+    private var folderName: String { ChromeProfileAction.folderName(directory) }
 
     var body: some View {
         Group {
             if let profiles, !profiles.isEmpty {
                 Picker("プロファイル", selection: Binding(
-                    get: { directory },
-                    set: { directory in
-                        if let profile = profiles.first(where: { $0.directory == directory }) { onChange(profile) }
+                    get: { folderName },
+                    set: { selected in
+                        if let profile = profiles.first(where: { $0.directory == selected }) { choose(profile, label: profile.name) }
                     }
                 )) {
-                    if !profiles.contains(where: { $0.directory == directory }) {
-                        Text(directory.isEmpty ? "未選択" : "\(name.isEmpty ? directory : name)（見つかりません）").tag(directory)
+                    if !profiles.contains(where: { $0.directory == folderName }) {
+                        Text(folderName.isEmpty ? "未選択" : "\(name.isEmpty ? folderName : name)（見つかりません）").tag(folderName)
                     }
                     ForEach(profiles, id: \.self) { profile in
                         let isDuplicated = profiles.filter { $0.name == profile.name }.count > 1
                         Text(isDuplicated ? "\(profile.name)（\(profile.directory)）" : profile.name).tag(profile.directory)
                     }
                 }
-            } else {
-                TextField("フォルダ名", text: Binding(
-                    get: { directory }, set: { onChange(ChromeProfile(directory: $0, name: "")) }
-                ), prompt: Text("Profile 1"))
-                if profiles != nil {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(guidance)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack {
-                            if isDenied {
-                                Button("システム設定を開く") {
-                                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!)
-                                }
-                            }
-                            Button("読み直す") { Task { await load() } }
-                        }
+            } else if profiles != nil {
+                LabeledContent("プロファイル") {
+                    HStack {
+                        Text(folderName.isEmpty ? "未選択" : name.isEmpty ? folderName : name).foregroundStyle(.secondary)
+                        Button("Chrome の設定を読み込む…") { chooseFile() }
                     }
                 }
+                Text(failure ?? "一覧を出すには、macOS の許可が必要です。ボタンを押し、「Local State」を選んで開いてください。")
+                    .font(.caption)
+                    .foregroundStyle(failure == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+                    .fixedSize(horizontal: false, vertical: true)
+                DisclosureGroup("手動で指定") {
+                    TextField("フォルダ名", text: Binding(
+                        get: { directory }, set: { onChange(.chromeProfile(directory: $0, name: name, menuTitles: nil), nil) }
+                    ), prompt: Text("Profile 1"))
+                    TextField("メニューに出る名前", text: Binding(
+                        get: { name }, set: { onChange(.chromeProfile(directory: directory, name: $0, menuTitles: nil), nil) }
+                    ), prompt: Text("仕事"))
+                    Text("フォルダ名は、Chrome で chrome://version を開き、「プロフィール パス」を貼り付けてください。Chrome の「プロファイル」メニューに出る名前も入れると、開いているウインドウを前に出します。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                // 中身が空だと task が始まらない
+                LabeledContent("プロファイル") { ProgressView().controlSize(.small) }
             }
         }
         .task { await load() }
     }
 
-    private var guidance: String {
-        let manual = "Chrome で chrome://version を開き、「プロフィール パス」をフォルダ名に貼り付けてください。Default や Profile 1 のように、最後の部分だけでも使えます。"
-        guard isDenied else { return "プロファイルの一覧を読めませんでした。\(manual)" }
-        return """
-        macOS が Chrome のデータへのアクセスを許可していないため、一覧を表示できません。
-        一覧から選ぶには、「プライバシーとセキュリティ > ファイルとフォルダ」で WheelLuncher を許可し、アプリを起動し直してください。
-        許可しない場合は、\(manual)
-        """
+    private func choose(_ profile: ChromeProfile, label: String?) {
+        onChange(.chromeProfile(directory: profile.directory, name: profile.name, menuTitles: profile.menuTitles), label)
+    }
+
+    private func show(_ loaded: [ChromeProfile]) {
+        profiles = loaded
+        // フォルダ名だけで指定した項目に、メニューで探すための名前を補う
+        if menuTitles == nil, let profile = loaded.first(where: { $0.directory == folderName }) {
+            choose(profile, label: nil)
+        }
     }
 
     // macOS の許可ダイアログで待たされることがあるので、画面を止めずに読む
     private func load() async {
-        let result = await Task.detached { Result { try ChromeProfile.loadAll() } }.value
-        switch result {
-        case .success(let loaded):
-            profiles = loaded
-            isDenied = false
-        case .failure(let error):
-            profiles = []
-            isDenied = (error as? CocoaError)?.code == .fileReadNoPermission
+        show(await Task.detached { (try? ChromeProfile.loadAll()) ?? [] }.value)
+    }
+
+    /// 自分で選んだファイルなら、macOS が読み取りを許可する
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = ChromeProfile.settingsFile
+        panel.message = "「Local State」を選んで開いてください。プロファイルの一覧を読み取ります。"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let loaded = try ChromeProfile.loadAll(from: url)
+            failure = loaded.isEmpty ? "選んだファイルにプロファイルの一覧がありません。「Local State」を選んでください。" : nil
+            show(loaded)
+        } catch {
+            failure = "読み取れませんでした: \(error.localizedDescription)"
         }
     }
 }
