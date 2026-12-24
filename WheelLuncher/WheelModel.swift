@@ -280,7 +280,8 @@ nonisolated enum ChromeProfileMenu {
     }
 
     static func select(_ candidates: [String]) -> Bool {
-        guard candidates.contains(where: { !$0.isEmpty }), let (app, items) = open(),
+        guard candidates.contains(where: { !$0.isEmpty }), isRunning,
+              AppAccess.isAllowed("com.google.Chrome", prompts: true), let (app, items) = open(),
               let index = index(of: candidates, in: items.map { axValue($0, kAXTitleAttribute) as? String ?? "" })
         else { return false }
         let result = AXUIElementPerformAction(items[index], kAXPressAction as CFString)
@@ -288,6 +289,10 @@ nonisolated enum ChromeProfileMenu {
         guard result == .success || result == .cannotComplete else { return false }
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         return true
+    }
+
+    private static var isRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
     }
 
     private static func open() -> (app: AXUIElement, items: [AXUIElement])? {
@@ -311,10 +316,46 @@ struct OpenURLAction: ActionExecuting {
     }
 }
 
+nonisolated enum AppAccess {
+    static var allowsAllApps: Bool { check(kAXTrustedCheckTargetAllApplications, prompts: false) }
+
+    /// prompts が true なら、未許可のときに macOS の確認を出す。結果を待たずに false を返す
+    static func isAllowed(_ bundleID: String?, prompts: Bool) -> Bool {
+        guard let bundleID else { return AXIsProcessTrusted() }
+        return check(bundleID as CFString, prompts: prompts)
+    }
+
+    private static func check(_ target: CFString, prompts: Bool) -> Bool {
+        AXIsProcessTrustedWithOptions([
+            kAXTrustedCheckOptionPrompt.takeUnretainedValue(): prompts as CFBoolean,
+            kAXTrustedCheckOptionTargetBundleIdentifier: target,
+        ] as CFDictionary)
+    }
+}
+
+enum FrontApp {
+    /// アプリごとの許可ではキーを送れないので、同じショートカットのメニュー項目を押す
+    static func perform(_ hotKey: HotKey) async -> Bool {
+        if CGPreflightPostEventAccess() {
+            sendKeystroke(keyCode: hotKey.keyCode, modifiers: CGEventFlags(rawValue: hotKey.modifiers))
+            return true
+        }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              AppAccess.isAllowed(app.bundleIdentifier, prompts: true) else { return false }
+        let processID = app.processIdentifier
+        let pattern = MenuKeyPattern(hotKey)
+        let isPressed = await Task.detached { MenuReader.press(pattern, processID: processID) }.value
+        if !isPressed { NSSound.beep() }
+        return isPressed
+    }
+}
+
 struct KeystrokeAction: ActionExecuting {
     let keyCode: UInt16
     let modifiers: CGEventFlags
-    func execute() { sendKeystroke(keyCode: keyCode, modifiers: modifiers) }
+    func execute() {
+        Task { _ = await FrontApp.perform(HotKey(keyCode: keyCode, modifiers: modifiers.rawValue)) }
+    }
 }
 
 struct PasteTextAction: ActionExecuting {
@@ -322,9 +363,46 @@ struct PasteTextAction: ActionExecuting {
     func execute() {
         guard !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
+        let saved = ClipboardContents(pasteboard)
+        let changeCount = Self.place(text, on: pasteboard)
+        Task {
+            // 貼り付けられなかったときは、手で貼れるように定型文を残す
+            guard await FrontApp.perform(HotKey(keyCode: 9, modifiers: CGEventFlags.maskCommand.rawValue)) else { return } // ⌘V
+            // 貼り付けの完了は分からないので、アプリが読み終わるまで待つ
+            try? await Task.sleep(for: .seconds(0.6))
+            saved.restore(to: pasteboard, ifUnchangedSince: changeCount)
+        }
+    }
+
+    static func place(_ text: String, on pasteboard: NSPasteboard) -> Int {
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        sendKeystroke(keyCode: 9, modifiers: .maskCommand) // ⌘V
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        // クリップボード履歴アプリに、一時的な内容だと伝える慣習の印
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pasteboard.writeObjects([item])
+        return pasteboard.changeCount
+    }
+}
+
+struct ClipboardContents {
+    private let items: [[NSPasteboard.PasteboardType: Data]]
+
+    init(_ pasteboard: NSPasteboard) {
+        items = (pasteboard.pasteboardItems ?? []).map { item in
+            Dictionary(uniqueKeysWithValues: Set(item.types).compactMap { type in item.data(forType: type).map { (type, $0) } })
+        }
+    }
+
+    /// 待っている間に別のものがコピーされていたら、そちらを優先する
+    func restore(to pasteboard: NSPasteboard, ifUnchangedSince changeCount: Int) {
+        guard pasteboard.changeCount == changeCount else { return }
+        pasteboard.clearContents()
+        pasteboard.writeObjects(items.map { contents in
+            let item = NSPasteboardItem()
+            contents.forEach { item.setData($0.value, forType: $0.key) }
+            return item
+        })
     }
 }
 
@@ -334,6 +412,7 @@ struct MenuItemAction: ActionExecuting {
     func execute() {
         guard !path.isEmpty,
               let app = NSWorkspace.shared.frontmostApplication,
+              AppAccess.isAllowed(app.bundleIdentifier, prompts: true),
               let menuBarRef = axValue(AXUIElementCreateApplication(app.processIdentifier),
                                        kAXMenuBarAttribute) else { return }
         let menuBar = menuBarRef as! AXUIElement

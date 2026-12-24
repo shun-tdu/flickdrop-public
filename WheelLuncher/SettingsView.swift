@@ -1,5 +1,7 @@
 import AppKit
+import ApplicationServices
 import Observation
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -348,6 +350,7 @@ private struct GeneralTab: View {
 
     var body: some View {
         Form {
+            LoginItemSection()
             Section {
                 LabeledContent("起動キー") {
                     KeyRecorder(hotKey: model.config.hotKey, requiresModifier: true,
@@ -372,8 +375,101 @@ private struct GeneralTab: View {
                 Text("2回目に触れたまま滑らせて選び、指を離すと実行します。macOS のアクセシビリティ設定で「3本指のドラッグ」をオンにしておく必要があります。")
                     .foregroundStyle(.secondary)
             }
+            PermissionSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+enum PrivacyPane: String {
+    case accessibility = "Privacy_Accessibility"
+    case filesAndFolders = "Privacy_FilesAndFolders"
+
+    func open() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(rawValue)")!)
+    }
+}
+
+private struct PermissionSection: View {
+    private enum Access: String { case all = "すべてのアプリを許可済み", perApp = "アプリごとに許可", none = "未許可" }
+
+    @State private var access = currentAccess
+
+    private static var currentAccess: Access {
+        AppAccess.allowsAllApps ? .all : AXIsProcessTrusted() ? .perApp : .none
+    }
+
+    var body: some View {
+        Section("macOS の許可") {
+            LabeledContent {
+                HStack {
+                    Label(access.rawValue,
+                          systemImage: access == .none ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(access == .none ? .orange : .green)
+                    Button("許可画面を開く") { PrivacyPane.accessibility.open() }
+                }
+            } label: {
+                Text("アクセシビリティ")
+                Text("ショートカット、メニュー項目、定型文、Chrome のウインドウ切り替えに使います。")
+            }
+            if access != .all {
+                Text("これらを初めて使うアプリでは、macOS の確認が出ます。許可してから、もう一度選んでください。アプリごとの許可で使えるのは、そのアプリのメニューにある操作だけです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            LabeledContent {
+                Button("許可画面を開く") { PrivacyPane.filesAndFolders.open() }
+            } label: {
+                Text("ファイルとフォルダ")
+                Text("Chrome のプロファイル一覧と画像の読み取りに使います。")
+            }
+        }
+        // 許可が変わっても通知は来ないので、表示中だけ確かめる
+        .task {
+            while !Task.isCancelled {
+                access = Self.currentAccess
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+}
+
+private struct LoginItemSection: View {
+    // システム設定からも変えられるので、保存せずに macOS の状態をそのまま映す
+    @State private var status = SMAppService.mainApp.status
+    @State private var error: String?
+
+    var body: some View {
+        Section {
+            Toggle("ログイン時に自動で起動", isOn: Binding(
+                get: { status == .enabled || status == .requiresApproval }, set: setEnabled
+            ))
+            if status == .requiresApproval {
+                LabeledContent("システム設定での許可が必要です") {
+                    Button("システム設定を開く") { SMAppService.openSystemSettingsLoginItems() }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        } footer: {
+            if !Bundle.main.bundlePath.hasPrefix("/Applications/") {
+                Text("今は開発用の場所から起動しています。「アプリケーション」フォルダに入れてから、オンにするのがおすすめです。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = SMAppService.mainApp.status
+        }
+    }
+
+    private func setEnabled(_ isOn: Bool) {
+        error = nil
+        do {
+            if isOn { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            self.error = "変更できませんでした: \(error.localizedDescription)"
+        }
+        status = SMAppService.mainApp.status
     }
 }
 

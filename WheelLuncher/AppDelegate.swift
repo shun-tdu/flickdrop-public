@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
-import ApplicationServices
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -52,10 +51,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil
         )
-
-        // キー送信・メニュー操作にはアクセシビリティ権限が要るので、未許可ならダイアログを出す
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        AXIsProcessTrustedWithOptions(options)
     }
 
     // 設定ウィンドウを閉じても常駐を続ける
@@ -187,7 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateSelection() {
         let location = NSEvent.mouseLocation
+        let previous = model.selectedSlot?.id
         model.select(dx: location.x - center.x, dy: location.y - center.y)
+        if let current = model.selectedSlot?.id, current != previous {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
     }
 
     private func hideWheel(by trigger: Trigger, runsSelection: Bool) {

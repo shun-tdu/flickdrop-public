@@ -25,6 +25,33 @@ nonisolated struct RawMenuItem: Sendable {
     let modifiers: Int
 }
 
+/// メニュー項目に書かれたキーとの照合。⇧ 付きの記号は「⇧=」とも「+」とも書かれる
+nonisolated struct MenuKeyPattern: Sendable {
+    let keyCode: Int
+    let modifiers: Int
+    let plain: String
+    let shifted: String?
+
+    @MainActor init(_ hotKey: HotKey) {
+        let flags = CGEventFlags(rawValue: hotKey.modifiers)
+        keyCode = Int(hotKey.keyCode)
+        modifiers = (flags.contains(.maskShift) ? 0x01 : 0) | (flags.contains(.maskAlternate) ? 0x02 : 0)
+            | (flags.contains(.maskControl) ? 0x04 : 0) | (flags.contains(.maskCommand) ? 0 : 0x08)
+        plain = KeyNames.describe(HotKey(keyCode: hotKey.keyCode, modifiers: 0))
+        shifted = flags.contains(.maskShift)
+            ? CGEvent(keyboardEventSource: nil, virtualKey: hotKey.keyCode, keyDown: true)
+                .flatMap(NSEvent.init(cgEvent:))?.characters(byApplyingModifiers: .shift)
+            : nil
+    }
+
+    func matches(character: String, virtualKey: Int?, modifiers: Int) -> Bool {
+        let isPrintable = character.unicodeScalars.first.map { $0.value > 0x20 && $0.value < 0x7F } ?? false
+        guard isPrintable else { return virtualKey == keyCode && modifiers == self.modifiers }
+        if modifiers == self.modifiers { return character.uppercased() == plain }
+        return modifiers == self.modifiers & ~0x01 && character == shifted
+    }
+}
+
 /// 項目数だけプロセス間通信が走るので、メインスレッドでは呼ばない
 nonisolated enum MenuReader {
     private static let maxDepth = 4
@@ -38,6 +65,31 @@ nonisolated enum MenuReader {
         // 先頭はどのアプリでも共通のアップルメニュー
         let menus = item(menuBar as! AXUIElement).children.dropFirst()
         return menus.flatMap { walk($0, path: [], depth: 0) }
+    }
+
+    /// よく使う項目は浅い所にあるので、浅い順に探す
+    static func press(_ pattern: MenuKeyPattern, processID: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(processID)
+        AXUIElementSetMessagingTimeout(app, 1)
+        var menuBar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &menuBar) == .success,
+              let menuBar else { return false }
+        var level = Array(item(menuBar as! AXUIElement).children.dropFirst())
+        for _ in 0...maxDepth {
+            var next: [AXUIElement] = []
+            for element in level {
+                let current = item(element)
+                if !current.character.isEmpty || current.virtualKey != nil,
+                   pattern.matches(character: current.character, virtualKey: current.virtualKey, modifiers: current.modifiers) {
+                    let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+                    // 応答待ちの時間切れでも、メニュー自体は実行されている
+                    return result == .success || result == .cannotComplete
+                }
+                next += current.children.flatMap { item($0).children }
+            }
+            level = next
+        }
+        return false
     }
 
     private struct Item {
@@ -164,7 +216,7 @@ final class ShortcutPickerModel {
         shortcuts = []
         selection = []
         guard let target else { return }
-        guard AXIsProcessTrusted() else {
+        guard AppAccess.isAllowed(target.bundleIdentifier, prompts: true) else {
             state = .notTrusted
             return
         }
@@ -230,10 +282,10 @@ struct ShortcutPickerView: View {
         ContentUnavailableView {
             Label("アクセシビリティの許可が必要です", systemImage: "lock")
         } description: {
-            Text("メニューを読み取るために、システム設定で WheelLuncher を許可してください。")
+            Text("メニューを読み取るために、このアプリの操作を WheelLuncher に許可してから、読み直してください。")
         } actions: {
             Button("システム設定を開く") {
-                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                PrivacyPane.accessibility.open()
             }
             Button("読み直す") { picker.load() }
         }
