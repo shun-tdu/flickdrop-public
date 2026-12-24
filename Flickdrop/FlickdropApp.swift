@@ -11,7 +11,7 @@ struct WheelApp: App {
             MenuBarIcon { appDelegate.openSettings = $0 }
         }
 
-        Window("WheelLuncher 設定", id: "settings") {
+        Window("Flickdrop 設定", id: "settings") {
             SettingsView(model: appDelegate.settings)
         }
         .windowResizability(.contentMinSize)
@@ -61,7 +61,7 @@ private struct MenuBarIcon: View {
 
     var body: some View {
         Image(systemName: "circle.circle")
-            .accessibilityLabel("Wheel")
+            .accessibilityLabel("Flickdrop")
             .onAppear {
                 onReady {
                     openWindow.inFront(id: "settings")

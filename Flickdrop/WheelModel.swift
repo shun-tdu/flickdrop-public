@@ -1,6 +1,6 @@
 //
 //  WheelModel.swift
-//  WheelLuncher
+//  Flickdrop
 //
 //
 
@@ -199,7 +199,7 @@ final class SettingsStore {
 
     func load() -> WheelConfig {
         guard let config = try? read() else {
-            print("Wheel: config.json を読めなかったのでデフォルトを使います")
+            print("Flickdrop: config.json を読めなかったのでデフォルトを使います")
             return .default
         }
         return config
@@ -237,7 +237,7 @@ struct LaunchAppAction: ActionExecuting {
     let bundleID: String
     func execute() {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            print("Wheel: app not found for bundle ID \(bundleID)")
+            print("Flickdrop: app not found for bundle ID \(bundleID)")
             return
         }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())

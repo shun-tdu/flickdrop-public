@@ -681,7 +681,7 @@ private struct ClipboardStatus: View {
                 Button("許可画面を開く") { PrivacyPane.pasteboard.open() }
             } label: {
                 Label("クリップボードを読めません", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text("システム設定で、WheelLuncher のほかのアプリからのペーストを「許可」にしてください。「確認」のままだとコピーのたびに確認が出るので、記録を止めています。")
+                Text("システム設定で、Flickdrop のほかのアプリからのペーストを「許可」にしてください。「確認」のままだとコピーのたびに確認が出るので、記録を止めています。")
             }
         }
     }
@@ -712,7 +712,7 @@ private struct BackupSection: View {
     private func exportConfig() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "WheelLuncher の設定"
+        panel.nameFieldStringValue = "Flickdrop の設定"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         report("書き出しました") { try model.exportConfig(to: url) }
     }
@@ -730,7 +730,7 @@ private struct BackupSection: View {
             try work()
             (message, isError) = (success, false)
         } catch is DecodingError {
-            (message, isError) = ("WheelLuncher の設定ファイルではないようです。今の設定は変えていません。", true)
+            (message, isError) = ("Flickdrop の設定ファイルではないようです。今の設定は変えていません。", true)
         } catch {
             (message, isError) = ("できませんでした: \(error.localizedDescription)", true)
         }

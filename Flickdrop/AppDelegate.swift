@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Unmanaged.passUnretained(self).toOpaque(), &eventHandlerRef
         )
         if handlerStatus != noErr {
-            print("Wheel: InstallEventHandler failed (\(handlerStatus))")
+            print("Flickdrop: InstallEventHandler failed (\(handlerStatus))")
         }
     }
 
@@ -140,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             GetApplicationEventTarget(), 0, &hotKeyRef
         )
         if registerStatus != noErr {
-            print("Wheel: RegisterEventHotKey failed (\(registerStatus))")
+            print("Flickdrop: RegisterEventHotKey failed (\(registerStatus))")
         }
         return registerStatus == noErr
     }

@@ -1,6 +1,6 @@
 //
 //  ContentView.swift
-//  WheelLuncher
+//  Flickdrop
 //
 //
 

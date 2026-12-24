@@ -195,7 +195,7 @@ extension MenuShortcut {
 final class ShortcutPickerModel {
     enum State { case loading, notTrusted, loaded }
 
-    /// WheelLuncher 自身を除いて、最後に前面だったアプリ
+    /// Flickdrop 自身を除いて、最後に前面だったアプリ
     private(set) var recentApp: NSRunningApplication?
     private(set) var target: NSRunningApplication?
     private(set) var state = State.loading
@@ -282,7 +282,7 @@ struct ShortcutPickerView: View {
         ContentUnavailableView {
             Label("アクセシビリティの許可が必要です", systemImage: "lock")
         } description: {
-            Text("メニューを読み取るために、このアプリの操作を WheelLuncher に許可してから、読み直してください。")
+            Text("メニューを読み取るために、このアプリの操作を Flickdrop に許可してから、読み直してください。")
         } actions: {
             Button("システム設定を開く") {
                 PrivacyPane.accessibility.open()

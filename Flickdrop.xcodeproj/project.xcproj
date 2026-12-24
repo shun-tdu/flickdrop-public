@@ -11,20 +11,20 @@
     ],
   },
   "files": [
-    { "kind": "folder", "path": "WheelLuncher", "target-membership": [ "WheelLuncher" ] },
+    { "kind": "folder", "path": "Flickdrop", "target-membership": [ "Flickdrop" ] },
     {
       "kind": "group",
       "name": "Products",
       "children": [
-        { "path": "<PRODUCTS>/WheelLuncher.app", "id": "24407A4630DB9794005650B2", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/Flickdrop.app", "id": "24407A4630DB9794005650B2", "type": "wrapper.application", "index": false },
       ],
     },
   ],
   "targets": [
     {
-      "name": "WheelLuncher",
+      "name": "Flickdrop",
       "id": "24407A4530DB9794005650B2",
-      "product": "Products/WheelLuncher.app",
+      "product": "Products/Flickdrop.app",
       "product-type": "application",
       "build-phases": [
         "compile-sources",
@@ -49,7 +49,7 @@
           "@executable_path/../Frameworks",
         ],
         "MARKETING_VERSION": "1.0",
-        "PRODUCT_BUNDLE_IDENTIFIER": "com.tahara.WheelLuncher",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.tahara.Flickdrop",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "REGISTER_APP_GROUPS": "YES",
         "STRING_CATALOG_GENERATE_SYMBOLS": "YES",
