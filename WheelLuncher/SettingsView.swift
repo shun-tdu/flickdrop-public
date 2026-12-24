@@ -346,20 +346,28 @@ final class SettingsModel {
         selectedProfile != nil && siblingCount(in: folderID) < range(in: folderID).upperBound
     }
 
-    /// 追加ボタンは、選択中の項目と同じ階層に足す
-    var canAddSibling: Bool { canAddSlot(to: selectedRow?.folderID) }
-    func addSibling() { addSlot(to: selectedRow?.folderID) }
+    /// 選択中の項目か、選択中の中身が入っているフォルダ。外側に開くものがなければ nil
+    var openSlotID: UUID? {
+        guard let row = selectedRow else { return nil }
+        if let folderID = row.folderID { return folderID }
+        if case .commonWheel = row.slot.action { return row.id }
+        return row.slot.children == nil ? nil : row.id
+    }
+
+    /// アプリ別ホイールから開いたときに出る、共通ホイールの項目
+    var commonSlots: [Slot] { config.profiles.first { $0.appBundleID == nil }?.slots.filter(\.fitsInFolder) ?? [] }
 
     var canRemoveSlot: Bool {
         guard let row = selectedRow else { return false }
         return siblingCount(in: row.folderID) > range(in: row.folderID).lowerBound
     }
 
-    func addSlot(to folderID: UUID?) {
+    /// index を省くと最後に足す
+    func addSlot(to folderID: UUID?, at index: Int? = nil) {
         guard canAddSlot(to: folderID) else { return }
         let slot = Slot.placeholder()
         selectedSlotID = slot.id
-        editSiblings(in: folderID) { $0.append(slot) }
+        editSiblings(in: folderID) { $0.insert(slot, at: min(index ?? $0.count, $0.count)) }
     }
 
     func removeSlot() {
@@ -368,15 +376,15 @@ final class SettingsModel {
         editSiblings(in: row.folderID) { $0.removeAll { $0.id == row.id } }
     }
 
-    /// 並べ替えは同じ階層の中だけ。フォルダの外へ動かした中身は、フォルダの端に置く
-    func moveRows(from source: IndexSet, to destination: Int) {
-        let rows = rows
-        guard let index = source.first, rows.indices.contains(index) else { return }
-        let row = rows[index]
+    /// 並べ替えは同じ階層の中だけ
+    func moveSlot(_ id: UUID, to index: Int) {
+        guard let row = rows.first(where: { $0.id == id }) else { return }
         let siblings = rows.filter { $0.folderID == row.folderID }
-        guard let from = siblings.firstIndex(where: { $0.id == row.id }) else { return }
-        let to = rows.prefix(destination).filter { $0.folderID == row.folderID }.count
-        editSiblings(in: row.folderID) { $0.move(fromOffsets: [from], toOffset: to) }
+        guard siblings.indices.contains(index), siblings[index].id != id else { return }
+        editSiblings(in: row.folderID) { slots in
+            guard let from = slots.firstIndex(where: { $0.id == id }) else { return }
+            slots.insert(slots.remove(at: from), at: index)
+        }
     }
 
     private func editSiblings(in folderID: UUID?, _ change: (inout [Slot]) -> Void) {
@@ -437,7 +445,7 @@ struct SettingsView: View {
                     .padding(8)
             }
         }
-        .frame(minWidth: 760, minHeight: 460)
+        .frame(minWidth: 970, minHeight: 600)
         .onAppear { model.reload() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.reload()
@@ -793,28 +801,23 @@ private struct WheelTab: View {
                        profile.slots.contains(where: \.controlsFrontApp) {
                         AppAccessNotice(bundleID: bundleID).id(bundleID)
                     }
-                    Divider()
-                    List(selection: $model.selectedSlotID) {
-                        ForEach(model.rows) { row in
-                            Label {
-                                Text(row.slot.label)
-                            } icon: {
-                                SlotIcon(slot: row.slot, appIconSize: 16)
-                            }
-                            .padding(.leading, row.folderID == nil ? 0 : 20)
-                        }
-                        .onMove(perform: model.moveRows)
-                    }
-                    AddRemoveBar(canAdd: model.canAddSibling, canRemove: model.canRemoveSlot,
-                                 add: model.addSibling, remove: model.removeSlot)
+                    WheelEditor(model: model)
+                        .id(model.selectedProfile?.id)
+                        .padding(.horizontal, 8)
+                    Text("＋で追加、ドラッグで並べ替え、⌘Z で取り消し")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
                 }
-                .frame(width: isForApps ? 200 : 240)
+                .frame(minWidth: 400)
                 Divider()
                 if let slot = model.selectedSlot {
                     SlotEditor(model: model, slot: slot)
                         .id(slot.id)
+                        .frame(width: 380)
                 } else {
                     ContentUnavailableView("項目を選んでください", systemImage: "circle.circle")
+                        .frame(width: 380)
                 }
             }
             .onChange(of: model.selectedAppProfileID) { model.fixSelection() }
@@ -993,6 +996,18 @@ private struct SlotEditor: View {
     var body: some View {
         Form {
             Section {
+                Picker("動作", selection: Binding(
+                    get: { ActionType(slot.action) },
+                    set: { type in
+                        guard type != ActionType(slot.action) else { return }
+                        if slot.children?.isEmpty == false { pendingType = type } else { setType(type) }
+                    }
+                )) {
+                    ForEach(availableTypes, id: \.self) { Text($0.rawValue) }
+                }
+                actionFields
+            }
+            Section {
                 TextField("名前", text: Binding(
                     get: { slot.label },
                     set: { label in model.updateSlot(slot.id) { $0.label = label } }
@@ -1007,18 +1022,6 @@ private struct SlotEditor: View {
                         set: { color in model.updateSlot(slot.id) { $0.color = color } }
                     ))
                 }
-            }
-            Section {
-                Picker("動作", selection: Binding(
-                    get: { ActionType(slot.action) },
-                    set: { type in
-                        guard type != ActionType(slot.action) else { return }
-                        if slot.children?.isEmpty == false { pendingType = type } else { setType(type) }
-                    }
-                )) {
-                    ForEach(availableTypes, id: \.self) { Text($0.rawValue) }
-                }
-                actionFields
             }
         }
         .formStyle(.grouped)
@@ -1185,7 +1188,7 @@ private struct SlotEditor: View {
                         .disabled(!model.canAddSlot(to: slot.id))
                 }
             }
-            Text("中の項目は、左の一覧で選ぶと編集できます。アイコンには、中のアプリが優先して表示されます。")
+            Text("中の項目は、ホイールの外側に開いた扇で編集できます。アイコンには、中のアプリが優先して表示されます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
