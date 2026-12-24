@@ -172,7 +172,7 @@ extension WheelConfig {
         profiles = try c.decode([Profile].self, forKey: .profiles)
         hotKey = try c.decodeIfPresent(HotKey.self, forKey: .hotKey) ?? .default
         opensWithTrackpad = try c.decodeIfPresent(Bool.self, forKey: .opensWithTrackpad) ?? true
-        dialScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .dialScrollSpeed) ?? 1
+        dialScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .dialScrollSpeed) ?? 1, 0.1), 4)
         recordsClipboard = try c.decodeIfPresent(Bool.self, forKey: .recordsClipboard) ?? true
         recordsActivity = try c.decodeIfPresent(Bool.self, forKey: .recordsActivity) ?? true
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? Appearance()
@@ -212,7 +212,7 @@ final class SettingsStore {
     func save(_ config: WheelConfig) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(config).write(to: fileURL)
+        try encoder.encode(config).write(to: fileURL, options: .atomic)
     }
 
     /// 読めなくなった設定ファイルを別名で残してから、デフォルトを書き込む
@@ -385,7 +385,16 @@ nonisolated enum ChromeProfileMenu {
 struct OpenURLAction: ActionExecuting {
     let urlString: String
     func execute() {
-        if let url = URL(string: urlString) { NSWorkspace.shared.open(url) }
+        guard let url = Self.url(urlString), NSWorkspace.shared.open(url) else { return NSSound.beep() }
+    }
+
+    /// 「example.com」のような、https:// を省いた書き方も受け付ける
+    static func url(_ string: String) -> URL? {
+        let string = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !string.isEmpty else { return nil }
+        if let url = URL(string: string), url.scheme != nil,
+           string.contains("://") || NSWorkspace.shared.urlForApplication(toOpen: url) != nil { return url }
+        return URL(string: "https://\(string)")
     }
 }
 
@@ -495,18 +504,34 @@ struct PasteTextAction: ActionExecuting {
 }
 
 struct PasteAction: ActionExecuting {
+    private static var last: Task<Void, Never>?
+
     let contents: ClipboardContents
     func execute() {
-        let pasteboard = NSPasteboard.general
-        let saved = ClipboardContents(pasteboard)
-        let changeCount = Self.place(contents, on: pasteboard)
-        Task {
-            // 貼り付けられなかったときは、手で貼れるように内容を残す
-            guard await FrontApp.perform(HotKey(keyCode: 9, modifiers: CGEventFlags.maskCommand.rawValue)) else { return } // ⌘V
-            // 貼り付けの完了は分からないので、アプリが読み終わるまで待つ
-            try? await Task.sleep(for: .seconds(0.6))
-            saved.restore(to: pasteboard, ifUnchangedSince: changeCount)
+        // 前の貼り付けが元の内容を戻す前に始めると、一時的な内容を元の内容と取り違える
+        let previous = Self.last
+        Self.last = Task {
+            await previous?.value
+            await paste()
         }
+    }
+
+    private func paste() async {
+        let pasteboard = NSPasteboard.general
+        let saved = Self.saved(pasteboard)
+        let changeCount = Self.place(contents, on: pasteboard)
+        // 貼り付けられなかったときは、手で貼れるように内容を残す
+        guard await FrontApp.perform(HotKey(keyCode: 9, modifiers: CGEventFlags.maskCommand.rawValue)) else { return } // ⌘V
+        // 貼り付けの完了は分からないので、アプリが読み終わるまで待つ
+        try? await Task.sleep(for: .seconds(0.6))
+        saved?.restore(to: pasteboard, ifUnchangedSince: changeCount)
+    }
+
+    /// 読めなかったときは nil。空の内容で「復元」してしまわないように、空と区別する
+    private static func saved(_ pasteboard: NSPasteboard) -> ClipboardContents? {
+        guard ![.ask, .alwaysDeny].contains(pasteboard.accessBehavior) else { return nil }
+        let saved = ClipboardContents(pasteboard)
+        return saved.firstType == nil && pasteboard.types?.isEmpty == false ? nil : saved
     }
 
     static func place(_ contents: ClipboardContents, on pasteboard: NSPasteboard) -> Int {
@@ -582,15 +607,22 @@ struct MenuItemAction: ActionExecuting {
     func execute() {
         guard !path.isEmpty,
               let app = NSWorkspace.shared.frontmostApplication,
-              AppAccess.isAllowed(app.bundleIdentifier, prompts: true),
-              let menuBarRef = axValue(AXUIElementCreateApplication(app.processIdentifier),
-                                       kAXMenuBarAttribute) else { return NSSound.beep() }
-        let menuBar = menuBarRef as! AXUIElement
-        guard let item = findMenuItem(in: menuBar, path: path) else {
-            print("Wheel: menu item not found: \(path)")
-            return NSSound.beep()
+              AppAccess.isAllowed(app.bundleIdentifier, prompts: true) else { return NSSound.beep() }
+        let processID = app.processIdentifier, path = path
+        // 相手のアプリの応答を待つ間に、ホイールが画面に残ったまま止まらないようにする
+        Task {
+            if await !Task.detached(operation: { Self.press(path, processID: processID) }).value { NSSound.beep() }
         }
-        AXUIElementPerformAction(item, kAXPressAction as CFString)
+    }
+
+    nonisolated private static func press(_ path: [String], processID: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(processID)
+        AXUIElementSetMessagingTimeout(app, 1)
+        guard let menuBar = axValue(app, kAXMenuBarAttribute),
+              let item = findMenuItem(in: menuBar as! AXUIElement, path: path) else { return false }
+        let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+        // 応答待ちの時間切れでも、メニュー自体は実行されている
+        return result == .success || result == .cannotComplete
     }
 }
 
@@ -616,7 +648,7 @@ private nonisolated func axChildren(_ element: AXUIElement) -> [AXUIElement] {
     (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
 }
 
-private func findMenuItem(in element: AXUIElement, path: [String]) -> AXUIElement? {
+private nonisolated func findMenuItem(in element: AXUIElement, path: [String]) -> AXUIElement? {
     guard let head = path.first else { return element }
     // メニューバー項目 → メニュー → 項目、と1段挟まるので子と孫の両方を見る
     let candidates = axChildren(element) + axChildren(element).flatMap(axChildren)

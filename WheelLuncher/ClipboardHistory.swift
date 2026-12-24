@@ -49,6 +49,8 @@ final class ClipboardHistory {
     @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private var changeCount = 0
     @ObservationIgnored private var timer: Timer?
+    /// 消去より前に始めた画像の変換の結果を捨てる
+    @ObservationIgnored private var generation = 0
 
     init(pasteboard: NSPasteboard) {
         self.pasteboard = pasteboard
@@ -59,7 +61,7 @@ final class ClipboardHistory {
         isRecording = isOn
         timer?.invalidate()
         timer = nil
-        entries = []
+        clear()
         isBlocked = false
         guard isOn else { return }
         changeCount = pasteboard.changeCount
@@ -73,6 +75,7 @@ final class ClipboardHistory {
     }
 
     func clear() {
+        generation += 1
         entries = []
     }
 
@@ -81,6 +84,8 @@ final class ClipboardHistory {
         let isBlocked = [.ask, .alwaysDeny].contains(pasteboard.accessBehavior)
         if isBlocked != self.isBlocked { self.isBlocked = isBlocked }
         guard pasteboard.changeCount != changeCount else { return }
+        // コピー元が書き込む途中では空に見えるので、中身が入るまで読んだことにしない
+        guard pasteboard.types?.isEmpty == false else { return }
         changeCount = pasteboard.changeCount
         guard !isBlocked, let types = pasteboard.types, Self.ignoredTypes.isDisjoint(with: types) else { return }
 
@@ -100,7 +105,8 @@ final class ClipboardHistory {
             // デスクトップなどは macOS の確認が出るので、ダイヤルを回している最中ではなくここで済ませる
             if !Dial.isBrowsable(first.path), Dial.isDownloaded(first) { Task { await Thumbnails.load(first) } }
         } else if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            // 大きな文字をすべて行に分けると、その間ホイールが開かない
+            let lines = text.prefix(2000).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
             let title = lines.first { !$0.isEmpty } ?? "空白"
             add(Entry(contents: contents, kind: .text(text), title: String(title.prefix(100)), date: .now))
         } else if let pdf = contents.values(of: .pdf).first, let image = NSImage(data: pdf) {
@@ -128,11 +134,11 @@ final class ClipboardHistory {
     }
 
     private func addImage(_ data: Data, _ contents: ClipboardContents) {
-        let date = Date.now
+        let date = Date.now, current = generation
         Task {
             // 大きな画像の変換で、画面を止めないようにする
             guard let (png, thumbnail, size) = await Task.detached(operation: { Self.convert(data) }).value,
-                  isRecording else { return }
+                  isRecording, current == generation else { return }
             var contents = contents
             contents.replaceTIFF(with: png)
             add(Entry(contents: contents, kind: .image(NSImage(cgImage: thumbnail, size: .zero)),
@@ -177,7 +183,7 @@ final class ClipboardHistory {
             case .text(let text):
                 item.symbol = "app.fill"
                 // 一覧の1行に収まる短いものは、本文を重ねて出さない
-                item.text = text.count > 10 ? String(text.prefix(300)) : nil
+                item.text = text.prefix(11).count > 10 ? String(text.prefix(300)) : nil
                 item.image = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)
             case .files(let urls, let icon):
                 let isMissing = urls.contains { !FileManager.default.fileExists(atPath: $0.path) }

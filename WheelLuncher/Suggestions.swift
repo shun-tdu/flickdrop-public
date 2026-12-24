@@ -147,6 +147,7 @@ enum Suggestions {
     }
 
     static func webURL(_ text: String) -> URL? {
+        guard text.prefix(4001).count <= 4000 else { return nil }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.contains(where: \.isWhitespace), let url = URL(string: text),
               ["http", "https"].contains(url.scheme?.lowercased()), url.host()?.isEmpty == false else { return nil }

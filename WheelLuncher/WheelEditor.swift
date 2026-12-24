@@ -39,6 +39,12 @@ struct WheelEditor: View {
                 .scaleEffect(scale)
                 .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        // 取り消しなどで足す場所や項目が消えると、終わりの通知が来ない
+        .onChange(of: model.rows.map(\.id)) { _, ids in
+            hovered = nil
+            if let drag, !ids.contains(drag.id) { self.drag = nil }
+        }
+        .onChange(of: model.openSlotID) { hovered = nil }
     }
 
     // MARK: 配置

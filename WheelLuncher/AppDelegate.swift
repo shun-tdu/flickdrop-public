@@ -60,6 +60,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil
         )
+        // キーを離したことが伝わらないまま残ると、戻ってきたときの操作で誤って実行してしまう
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(cancelWheel), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(cancelWheel), name: Notification.Name("com.apple.screenIsLocked"), object: nil
+        )
     }
 
     // 設定ウィンドウを閉じても常駐を続ける
@@ -138,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func unregisterHotKey() {
+        hideWheel(by: .hotKey, runsSelection: false)
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         hotKeyRef = nil
     }
@@ -158,6 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ActivityLog.shared.noteApp(app)
     }
 
+    @objc private func cancelWheel() {
+        if let activeTrigger { hideWheel(by: activeTrigger, runsSelection: false) }
+    }
+
     @objc private func didWake() {
         settings.activateTrackpad()
     }
@@ -173,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.prepare(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier, trigger: trigger.rawValue)
 
         // 画面端ではホイールが画面内に収まるように中心をずらす。外側のリングの分はフォルダがあるときだけ空ける
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) }) ?? NSScreen.main {
             let margin = model.hasFolder ? WheelGeometry.panelSize / 2 : WheelGeometry.innerRingRadius + 20
             let area = screen.visibleFrame.insetBy(dx: margin, dy: margin)
             let clamped = NSPoint(x: min(max(center.x, area.minX), area.maxX),

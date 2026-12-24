@@ -354,6 +354,13 @@ final class SettingsModel {
         return row.slot.children == nil ? nil : row.id
     }
 
+    func controlsFrontApp(_ profile: Profile) -> Bool {
+        profile.slots.contains { slot in
+            if case .commonWheel = slot.action { return commonSlots.contains(where: \.controlsFrontApp) }
+            return slot.controlsFrontApp
+        }
+    }
+
     /// アプリ別ホイールから開いたときに出る、共通ホイールの項目
     var commonSlots: [Slot] { config.profiles.first { $0.appBundleID == nil }?.slots.filter(\.fitsInFolder) ?? [] }
 
@@ -798,7 +805,7 @@ private struct WheelTab: View {
                 VStack(spacing: 0) {
                     WheelHeader(bundleID: isForApps ? model.selectedProfile?.appBundleID : nil)
                     if isForApps, let profile = model.selectedProfile, let bundleID = profile.appBundleID,
-                       profile.slots.contains(where: \.controlsFrontApp) {
+                       model.controlsFrontApp(profile) {
                         AppAccessNotice(bundleID: bundleID).id(bundleID)
                     }
                     WheelEditor(model: model)
